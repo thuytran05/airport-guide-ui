@@ -8,7 +8,8 @@ services:
     environment:
       - APP_ENV=production
       - ROBOT_ADAPTER_MODE=ros
-      - ROS_DOMAIN_ID=0
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      - ROBOT_PROFILE=${ROBOT_PROFILE:-}
       - BACKEND_HOST=0.0.0.0
       - BACKEND_PORT=8000
       - SECRET_KEY=change_this_to_a_secure_random_key_in_production

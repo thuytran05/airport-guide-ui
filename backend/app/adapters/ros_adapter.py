@@ -5,6 +5,7 @@ import math
 import uuid
 import io
 import os
+import json
 import threading
 import logging
 import pathlib
@@ -159,11 +160,15 @@ class RosRobotAdapter(BaseRobotAdapter):
         self._voice_session_id: str = ""
         self._message = "Đang kết nối tới các topic ROS..."
 
+        self._escort_mode: bool = bool(getattr(self._cfg, "escort_mode", False))
         self._destinations_file = pathlib.Path(self._cfg.destinations_storage_path)
         self._destinations_seed_file = pathlib.Path(self._cfg.destinations_seed_path)
         self._destinations_version: int = 0
         self._pending_dest_modifications: Set[str] = set()
-        self._destinations: List[Dict[str, Any]] = self._load_destinations()
+        # Trong chế độ escort, danh mục điểm đến chỉ đọc từ /voice/places_catalog của ws,
+        # tuyệt đối không seed hay đọc fallback từ file YAML phía web.
+        self._destinations: List[Dict[str, Any]] = [] if self._escort_mode else self._load_destinations()
+        self._init_escort_state_locked()
         self._occupancy_grid_data: Optional[List[int]] = None
         self._alerts: List[Dict[str, Any]] = []
         self._path: Optional[List[Dict[str, float]]] = None
@@ -347,9 +352,9 @@ class RosRobotAdapter(BaseRobotAdapter):
                 String, response_cfg.name, lambda m: setattr(self, "_voice_response", m.data), 1
             )
 
-        # 10. Manual cmd_vel Publisher
+        # 10. Manual cmd_vel Publisher (TUYỆT ĐỐI KHÔNG tạo trong chế độ escort)
         cmd_cfg = self._cfg.get_topic("cmd_vel_manual")
-        if cmd_cfg and cmd_cfg.enabled:
+        if not getattr(self, "_escort_mode", False) and cmd_cfg and cmd_cfg.enabled:
             qos = _build_qos(cmd_cfg.qos)
             if getattr(cmd_cfg, "type", "") == "geometry_msgs/msg/Twist":
                 self._pub_cmd_vel = self._node.create_publisher(Twist, cmd_cfg.name, qos)
@@ -361,25 +366,32 @@ class RosRobotAdapter(BaseRobotAdapter):
         else:
             self._pub_cmd_vel = None
             self._cmd_vel_is_twist = False
+            if getattr(self, "_escort_mode", False):
+                logger.info("Escort mode: Đã khóa và không khởi tạo publisher cmd_vel_manual.")
 
-        # 11. Service Clients
-        voice_srv_cfg = self._cfg.get_service("voice_start")
-        if voice_srv_cfg and voice_srv_cfg.enabled:
-            self._cli_voice_start = self._node.create_client(Trigger, voice_srv_cfg.name)
+        # 11. Service Clients (chặn hoàn toàn các service điều khiển độc lập khi bật escort)
+        if not getattr(self, "_escort_mode", False):
+            voice_srv_cfg = self._cfg.get_service("voice_start")
+            if voice_srv_cfg and voice_srv_cfg.enabled:
+                self._cli_voice_start = self._node.create_client(Trigger, voice_srv_cfg.name)
 
-        manual_srv_cfg = self._cfg.get_service("set_manual_control")
-        if manual_srv_cfg and manual_srv_cfg.enabled:
-            self._cli_set_manual = self._node.create_client(SetBool, manual_srv_cfg.name)
+            manual_srv_cfg = self._cfg.get_service("set_manual_control")
+            if manual_srv_cfg and manual_srv_cfg.enabled:
+                self._cli_set_manual = self._node.create_client(SetBool, manual_srv_cfg.name)
 
-        upsert_srv_cfg = self._cfg.get_service("destinations_upsert")
-        if upsert_srv_cfg and upsert_srv_cfg.enabled and HAS_AIRPORT_INTERFACES:
-            self._cli_upsert_dest = self._node.create_client(UpsertDestination, upsert_srv_cfg.name)
+            upsert_srv_cfg = self._cfg.get_service("destinations_upsert")
+            if upsert_srv_cfg and upsert_srv_cfg.enabled and HAS_AIRPORT_INTERFACES:
+                self._cli_upsert_dest = self._node.create_client(UpsertDestination, upsert_srv_cfg.name)
+            else:
+                self._cli_upsert_dest = None
         else:
+            self._cli_voice_start = None
+            self._cli_set_manual = None
             self._cli_upsert_dest = None
 
-        # 12. Nav2 Action Client & Status Monitoring
+        # 12. Nav2 Action Client & Status Monitoring (TUYỆT ĐỐI KHÔNG tạo trong chế độ escort)
         nav_action_cfg = self._cfg.get_action("navigate")
-        if nav_action_cfg and nav_action_cfg.enabled and HAS_NAV2_ACTION:
+        if not getattr(self, "_escort_mode", False) and nav_action_cfg and nav_action_cfg.enabled and HAS_NAV2_ACTION:
             self._action_nav = ActionClient(self._node, NavigateToPose, nav_action_cfg.name)
             logger.info(f"Created Nav2 action client: {nav_action_cfg.name}")
             try:
@@ -401,6 +413,12 @@ class RosRobotAdapter(BaseRobotAdapter):
                 logger.warning(f"Không thể subscribe action status: {e}")
         else:
             self._action_nav = None
+            if getattr(self, "_escort_mode", False):
+                logger.info("Escort mode: Đã khóa và không khởi tạo NavigateToPose ActionClient.")
+
+        # 12b. Escort Contract Topics (khi escort_mode = True)
+        if getattr(self, "_escort_mode", False):
+            self._setup_escort_subscribers_and_publishers()
 
         # 13. Clock Topic (sim profile — theo dõi /clock để phát hiện Gazebo tạm dừng/restart)
         if self._cfg.use_sim_time:
@@ -413,6 +431,419 @@ class RosRobotAdapter(BaseRobotAdapter):
                 logger.info(f"Subscribed clock topic: {clock_cfg.name} (sim mode)")
             else:
                 logger.warning("Profile sim nhưng chưa cấu hình topic 'clock'. Không theo dõi sim clock.")
+
+    # =========================================================================
+    # ESCORT MODE (THIN WEB CLIENT CONTRACT WITH WS)
+    # =========================================================================
+
+    def _init_escort_state_locked(self):
+        self._escort_ws_connected: bool = False
+        self._escort_catalog_stale: bool = True
+        self._escort_catalog_read_only: bool = True
+        self._escort_catalog_source_file: Optional[str] = None
+        self._escort_categories: List[Dict[str, Any]] = []
+        self._escort_supported_actions: List[str] = ["navigate_id", "text_nlu", "cancel", "replace_id"]
+        self._escort_mission_state: str = "IDLE"
+        self._escort_active_mission: Optional[Dict[str, Any]] = None
+        self._escort_last_terminal_mission: Optional[Dict[str, Any]] = None
+        self._escort_recent_requests: List[Dict[str, Any]] = []
+        self._escort_last_feedback: Optional[Dict[str, Any]] = None
+        self._escort_tracking: Dict[str, Any] = {
+            "state": "IDLE",
+            "locked": False,
+            "obs_fresh": False,
+            "session_id": None,
+            "reason_code": "NO_CONNECTION",
+            "target_distance_m": None,
+            "target_bearing_rad": None,
+            "stale": True,
+        }
+        self._escort_last_ui_status_mono: float = 0.0
+        self._escort_last_nav_state_mono: float = 0.0
+        self._escort_last_catalog_mono: float = 0.0
+        self._escort_last_tracking_mono: float = 0.0
+        self._escort_req_owners: collections.OrderedDict[str, str] = collections.OrderedDict()
+        self._escort_mission_owners: collections.OrderedDict[str, str] = collections.OrderedDict()
+        self._escort_req_seq: int = 0
+        self._escort_last_seen_terminal_id: str = ""
+        self._pub_escort_ui_request = None
+
+    def _setup_escort_subscribers_and_publishers(self):
+        if not HAS_RCLPY or not getattr(self, "_node", None):
+            return
+
+        sub_specs = [
+            ("escort_places_catalog", self._on_escort_places_catalog, "_sub_escort_catalog"),
+            ("escort_ui_status", self._on_escort_ui_status, "_sub_escort_ui_status"),
+            ("escort_nav_state", self._on_escort_nav_state, "_sub_escort_nav_state"),
+            ("escort_nav_status", self._on_escort_nav_status, "_sub_escort_nav_status"),
+            ("escort_tracking_session", self._on_escort_tracking_session, "_sub_escort_tracking"),
+            ("escort_voice_feedback", self._on_escort_voice_feedback, "_sub_escort_feedback"),
+        ]
+        for key, cb, attr in sub_specs:
+            cfg = self._cfg.get_topic(key)
+            if cfg and cfg.enabled:
+                qos = _build_qos(cfg.qos)
+                sub = self._node.create_subscription(String, cfg.name, cb, qos)
+                setattr(self, attr, sub)
+                logger.info(f"Escort subscribed {key}: {cfg.name}")
+
+        req_cfg = self._cfg.get_topic("escort_ui_request")
+        if req_cfg and req_cfg.enabled:
+            qos = _build_qos(req_cfg.qos)
+            self._pub_escort_ui_request = self._node.create_publisher(String, req_cfg.name, qos)
+            logger.info(f"Escort created publisher: {req_cfg.name}")
+
+    def _on_escort_places_catalog(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except Exception as e:
+            logger.warning(f"Lỗi parse /voice/places_catalog: {e}")
+            return
+        if not isinstance(data, dict):
+            return
+
+        default_frame = data.get("default_frame_id", "map")
+        places = data.get("places", []) or []
+        categories = data.get("categories", []) or []
+
+        converted: List[Dict[str, Any]] = []
+        for p in places:
+            if not isinstance(p, dict) or not p.get("id"):
+                continue
+            yaw = float(p.get("yaw", 0.0) or 0.0)
+            converted.append({
+                "id": str(p["id"]),
+                "name": str(p.get("name") or p["id"]),
+                "description": str(p.get("description") or ""),
+                "category": str(p.get("category") or ""),
+                "enabled": bool(p.get("enabled", True)),
+                "aliases": list(p.get("aliases") or []),
+                "map_id": str(p.get("frame_id") or default_frame),
+                "pose": {
+                    "position": {
+                        "x": float(p.get("x", 0.0) or 0.0),
+                        "y": float(p.get("y", 0.0) or 0.0),
+                        "z": 0.0,
+                    },
+                    "orientation": {
+                        "x": 0.0,
+                        "y": 0.0,
+                        "z": math.sin(yaw / 2.0),
+                        "w": math.cos(yaw / 2.0),
+                    },
+                },
+            })
+
+        with self._lock:
+            changed = (converted != self._destinations) or (categories != self._escort_categories) or self._escort_catalog_stale
+            self._destinations = converted
+            self._escort_categories = categories
+            self._escort_catalog_read_only = bool(data.get("read_only", True))
+            self._escort_catalog_source_file = data.get("source_file")
+            self._escort_catalog_stale = False
+            self._escort_last_catalog_mono = time.monotonic()
+            if changed:
+                self._destinations_version = getattr(self, "_destinations_version", 0) + 1
+
+    def _resolve_escort_owner_locked(self, mission: Optional[Dict[str, Any]]) -> str:
+        if not mission:
+            return ""
+        cid = str(mission.get("client_request_id") or "")
+        mid = str(mission.get("mission_id") or "")
+        if mid and mid in self._escort_mission_owners:
+            return self._escort_mission_owners[mid]
+        if cid and cid in self._escort_req_owners:
+            owner = self._escort_req_owners[cid]
+            if mid:
+                self._escort_mission_owners[mid] = owner
+                while len(self._escort_mission_owners) > 100:
+                    self._escort_mission_owners.popitem(last=False)
+            return owner
+        return ""
+
+    def _on_escort_ui_status(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except Exception as e:
+            logger.warning(f"Lỗi parse /voice/ui_status: {e}")
+            return
+        if not isinstance(data, dict):
+            return
+
+        with self._lock:
+            now_mono = time.monotonic()
+            self._escort_last_ui_status_mono = now_mono
+            self._escort_ws_connected = True
+            if self._escort_last_catalog_mono > 0:
+                self._escort_catalog_stale = False
+
+            if isinstance(data.get("supported_actions"), list):
+                self._escort_supported_actions = [str(a) for a in data["supported_actions"]]
+
+            m_state = str(data.get("mission_state") or "IDLE").upper()
+            self._escort_mission_state = m_state
+            active = data.get("active_mission")
+            term = data.get("last_terminal_mission")
+            # Chỉ coi là active_mission thực sự khi mission_state != "IDLE" và có destination_id/mission_id hợp lệ
+            if m_state != "IDLE" and isinstance(active, dict) and active.get("mission_id"):
+                self._escort_active_mission = active
+            else:
+                self._escort_active_mission = None
+            self._escort_last_terminal_mission = term if isinstance(term, dict) else None
+
+            if isinstance(data.get("recent_requests"), list):
+                self._escort_recent_requests = data["recent_requests"][-20:]
+
+            # Đồng bộ các trường navigation_state chung để tương thích UI hiện có
+            if self._escort_active_mission:
+                am = self._escort_active_mission
+                am_status = str(am.get("status") or m_state or "NAVIGATING").upper()
+                if m_state in ("ANNOUNCING", "STARTING"):
+                    self._navigation_state = "ACCEPTED"
+                elif m_state == "CANCELING" or am_status == "CANCELING":
+                    self._navigation_state = "CANCELING"
+                else:
+                    self._navigation_state = "NAVIGATING"
+                self._has_goal = True
+                self._destination_id = str(am.get("destination_id") or "")
+                self._trip_id = str(am.get("mission_id") or "")
+                self._goal_id = str(am.get("goal_attempt_id") or am.get("nav2_uuid") or "")
+                self._owner_id = self._resolve_escort_owner_locked(am)
+                dest_name = am.get("destination_name") or self._destination_id
+                self._message = f"Đang dẫn đường tới: {dest_name}" if self._navigation_state == "NAVIGATING" else f"Đang chuẩn bị dẫn đường tới: {dest_name}"
+            else:
+                self._has_goal = False
+                self._path = None
+                self._path_version = getattr(self, "_path_version", 0) + 1
+                self._distance_remaining = None
+                self._estimated_time_remaining = None
+                self._owner_id = ""
+                if m_state == "IDLE" and self._escort_last_terminal_mission:
+                    tm = self._escort_last_terminal_mission
+                    t_status = str(tm.get("status") or "IDLE").upper()
+                    t_reason = str(tm.get("reason") or "")
+                    t_dest = str(tm.get("destination_name") or tm.get("destination_id") or "")
+                    self._destination_id = str(tm.get("destination_id") or "")
+                    self._trip_id = str(tm.get("mission_id") or "")
+                    self._goal_id = str(tm.get("goal_attempt_id") or "")
+                    if t_status == "SUCCEEDED":
+                        self._navigation_state = "SUCCEEDED"
+                        self._message = f"Đã tới đích: {t_dest}"
+                    elif t_status == "CANCELED":
+                        self._navigation_state = "CANCELED"
+                        self._message = f"Chuyến đi đã bị hủy ({t_reason})" if t_reason else "Chuyến đi đã bị hủy"
+                    elif t_status in ("ABORTED", "FAILED"):
+                        self._navigation_state = "FAILED"
+                        self._message = f"Dẫn đường thất bại ({t_reason})" if t_reason else "Dẫn đường thất bại"
+                    else:
+                        self._navigation_state = "IDLE"
+                else:
+                    self._navigation_state = "IDLE"
+                    self._destination_id = ""
+                    self._trip_id = ""
+                    self._goal_id = ""
+
+    def _on_escort_nav_state(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+
+        with self._lock:
+            self._escort_last_nav_state_mono = time.monotonic()
+            self._escort_ws_connected = True
+            if self._escort_last_catalog_mono > 0:
+                self._escort_catalog_stale = False
+            if "distance_remaining" in data:
+                self._distance_remaining = data.get("distance_remaining")
+            if "eta_seconds" in data:
+                self._estimated_time_remaining = data.get("eta_seconds")
+
+    def _on_escort_nav_status(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        ev = str(data.get("event") or data.get("status") or "").upper()
+        dest = str(data.get("destination_name") or data.get("destination_id") or "")
+        if ev:
+            event_logger.add_event("INFO", "NAVIGATION", f"[ws] {ev}: {dest}".strip(": "))
+
+    def _on_escort_tracking_session(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except Exception as e:
+            logger.warning(f"Lỗi parse /tracking/session_state: {e}")
+            return
+        if not isinstance(data, dict):
+            return
+
+        with self._lock:
+            self._escort_last_tracking_mono = time.monotonic()
+            self._escort_tracking = {
+                "state": str(data.get("state") or "IDLE"),
+                "locked": bool(data.get("locked", False)),
+                "obs_fresh": bool(data.get("obs_fresh", False)),
+                "session_id": data.get("session_id"),
+                "reason_code": str(data.get("reason_code") or ""),
+                "target_distance_m": data.get("target_distance_m"),
+                "target_bearing_rad": data.get("target_bearing_rad"),
+                "stale": False,
+            }
+
+    def _on_escort_voice_feedback(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except Exception as e:
+            logger.warning(f"Lỗi parse /voice/feedback: {e}")
+            return
+        if not isinstance(data, dict):
+            return
+
+        with self._lock:
+            cid = str(data.get("client_request_id") or "")
+            mid = str(data.get("mission_id") or "")
+            ev = str(data.get("event") or "").upper()
+            st = str(data.get("status") or "")
+            speech = str(data.get("speech_text") or data.get("message") or "")
+
+            # Chống terminal cũ đến muộn: nếu đang có active_mission khác mission_id của feedback terminal này, bỏ qua ghi đè
+            if ev in ("SUCCEEDED", "FAILED", "CANCELED", "ABORTED") and self._escort_active_mission:
+                active_mid = str(self._escort_active_mission.get("mission_id") or "")
+                if mid and active_mid and mid != active_mid:
+                    logger.info(f"Bỏ qua feedback terminal cũ ({mid}) khi đang chạy chuyến mới ({active_mid}).")
+                    return
+
+            self._escort_last_feedback = {
+                "event": ev,
+                "status": st,
+                "client_request_id": cid,
+                "request_id": data.get("request_id"),
+                "mission_id": mid,
+                "destination_id": data.get("destination_id"),
+                "destination_name": data.get("destination_name"),
+                "message": speech,
+                "duplicate": bool(data.get("duplicate", False)),
+                "received_at": int(time.time() * 1000),
+            }
+
+            if speech:
+                self._voice_response = speech
+                if cid and cid in self._escort_req_owners:
+                    self._voice_requester_id = self._escort_req_owners[cid]
+
+            # Nếu ws yêu cầu xác nhận đề xuất (tùy chọn mở rộng)
+            if ev == "PROPOSAL" and data.get("destination_id"):
+                self._voice_proposal = {
+                    "proposal_id": cid or uuid.uuid4().hex,
+                    "destination_id": data.get("destination_id"),
+                    "destination_name": data.get("destination_name") or data.get("destination_id"),
+                    "status": "MATCHED",
+                    "transcript": data.get("text") or speech,
+                    "requester_id": self._escort_req_owners.get(cid, ""),
+                    "created_at": int(time.time() * 1000),
+                    "expires_at": int(time.time() * 1000) + 30000,
+                    "confirmed": False,
+                }
+
+    def _evaluate_escort_liveness_locked(self, now_mono: float) -> Tuple[bool, bool]:
+        """
+        Kiểm tra kết nối tới ws (nav_command_node & tracking_manager_node).
+        Trả về (ws_connected, tracking_stale).
+        """
+        last_voice_hb = max(self._escort_last_ui_status_mono, self._escort_last_nav_state_mono)
+        ws_alive = last_voice_hb > 0 and (now_mono - last_voice_hb) <= 4.0
+        self._escort_ws_connected = ws_alive
+        if not ws_alive:
+            self._escort_catalog_stale = True
+
+        tracking_stale = not (self._escort_last_tracking_mono > 0 and (now_mono - self._escort_last_tracking_mono) <= 2.5)
+        self._escort_tracking["stale"] = tracking_stale
+        if tracking_stale:
+            self._escort_tracking["obs_fresh"] = False
+            self._escort_tracking["locked"] = False
+            if self._escort_last_tracking_mono == 0:
+                self._escort_tracking["reason_code"] = "NO_CONNECTION"
+            else:
+                self._escort_tracking["reason_code"] = "TRACKING_HEARTBEAT_TIMEOUT"
+
+        return ws_alive, tracking_stale
+
+    def _next_escort_request_id_locked(self, client_request_id: Optional[str] = None) -> str:
+        if client_request_id and str(client_request_id).strip():
+            return str(client_request_id).strip()
+        self._escort_req_seq += 1
+        return f"ui-req-{int(time.time() * 1000)}-{self._escort_req_seq}"
+
+    def _publish_escort_ui_request_locked(self, payload: Dict[str, Any], owner_id: str) -> Tuple[bool, str]:
+        if not self._pub_escort_ui_request:
+            return False, "Cổng gửi lệnh /voice/ui_request chưa được khởi tạo."
+        if not self._escort_ws_connected:
+            return False, "Mất kết nối tới hệ thống điều phối ws. Không thể gửi yêu cầu."
+
+        cid = str(payload.get("client_request_id") or "")
+        if cid and owner_id:
+            self._escort_req_owners[cid] = owner_id
+            while len(self._escort_req_owners) > 200:
+                self._escort_req_owners.popitem(last=False)
+
+        try:
+            msg = String()
+            msg.data = json.dumps(payload, ensure_ascii=False)
+            self._pub_escort_ui_request.publish(msg)
+            return True, cid
+        except Exception as e:
+            logger.error(f"Lỗi publish /voice/ui_request: {e}")
+            return False, f"Lỗi gửi lệnh tới ws: {e}"
+
+    def send_voice_text_nlu(
+        self,
+        text: str,
+        owner_id: str,
+        client_request_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Gửi nguyên câu tiếng Việt tới NLU thật của ws qua /voice/ui_request (type=text_nlu)."""
+        clean_text = (text or "").strip()
+        if not clean_text:
+            return {"success": False, "message": "Nội dung câu lệnh không được để trống."}
+
+        if not getattr(self, "_escort_mode", False):
+            return {"success": False, "message": "Chức năng gửi câu tiếng Việt tới NLU ws chỉ khả dụng trong chế độ Escort."}
+
+        with self._lock:
+            now_mono = time.monotonic()
+            ws_alive, _ = self._evaluate_escort_liveness_locked(now_mono)
+            if not ws_alive:
+                return {"success": False, "message": "Mất kết nối tới hệ thống điều phối ws. Vui lòng thử lại khi kết nối phục hồi."}
+
+            # Chặn hành khách khác gửi đè nếu đang có chuyến của người khác
+            if self._escort_active_mission:
+                active_owner = self._resolve_escort_owner_locked(self._escort_active_mission)
+                if active_owner and owner_id and owner_id != active_owner and not str(owner_id).startswith("admin"):
+                    return {"success": False, "message": "Robot đang thực hiện chuyến đi của hành khách khác."}
+
+            cid = self._next_escort_request_id_locked(client_request_id)
+            payload = {
+                "client_request_id": cid,
+                "type": "text_nlu",
+                "text": clean_text,
+            }
+            ok, info = self._publish_escort_ui_request_locked(payload, owner_id)
+            if not ok:
+                return {"success": False, "message": info}
+            self._voice_transcript = clean_text
+            self._voice_requester_id = owner_id
+            return {
+                "success": True,
+                "accepted": True,
+                "client_request_id": cid,
+                "message": "Đã gửi yêu cầu tới hệ thống xử lý ngôn ngữ ws.",
+            }
 
     def _on_pose(self, msg: PoseStamped):
         """Callback cho PoseStamped (profile real hoặc các cấu hình dùng PoseStamped)."""
@@ -843,6 +1274,29 @@ class RosRobotAdapter(BaseRobotAdapter):
                 "external_goal_active": getattr(self, "_nav2_has_active_goal", False),
             }
 
+            if getattr(self, "_escort_mode", False):
+                ws_alive, _ = self._evaluate_escort_liveness_locked(now_mono)
+                result["is_connected"] = bool(ws_alive)
+                if not ws_alive:
+                    result["message"] = "Mất kết nối tới hệ thống điều phối ws."
+                result["escort"] = {
+                    "enabled": True,
+                    "ws_connected": bool(ws_alive),
+                    "catalog_read_only": self._escort_catalog_read_only,
+                    "catalog_stale": self._escort_catalog_stale,
+                    "catalog_source_file": self._escort_catalog_source_file,
+                    "categories": list(self._escort_categories),
+                    "supported_actions": list(self._escort_supported_actions),
+                    "mission_state": self._escort_mission_state,
+                    "active_mission": dict(self._escort_active_mission) if self._escort_active_mission else None,
+                    "last_terminal_mission": dict(self._escort_last_terminal_mission) if self._escort_last_terminal_mission else None,
+                    "recent_requests": list(self._escort_recent_requests),
+                    "last_feedback": dict(self._escort_last_feedback) if self._escort_last_feedback else None,
+                    "tracking": dict(self._escort_tracking),
+                }
+            else:
+                result["escort"] = None
+
             result["readiness"] = self._get_readiness_locked()
 
             if self._cfg.use_sim_time:
@@ -859,6 +1313,28 @@ class RosRobotAdapter(BaseRobotAdapter):
 
     def _get_readiness_locked(self) -> Dict[str, Any]:
         reasons = []
+        if getattr(self, "_escort_mode", False):
+            ws_alive, tracking_stale = self._evaluate_escort_liveness_locked(time.monotonic())
+            if not ws_alive:
+                reasons.append("Mất kết nối tới hệ thống điều phối ws.")
+            if self._escort_catalog_stale:
+                reasons.append("Danh mục điểm đến từ ws đang cũ hoặc chưa nhận được.")
+            if self._cfg.use_sim_time and getattr(self, "_clock_stalled", False):
+                reasons.append("Mô phỏng Gazebo đang tạm dừng (clock không tiến).")
+            if not getattr(self, "_map_version", None) or not getattr(self, "_map_png", None):
+                reasons.append("Chưa nhận được bản đồ OccupancyGrid từ ROS (/map).")
+            if tracking_stale:
+                reasons.append("Mất tín hiệu từ hệ thống theo dõi hành khách (/tracking/session_state).")
+            elif not self._escort_tracking.get("locked") or self._escort_tracking.get("state") != "LOCKED_WAIT_DESTINATION":
+                reasons.append("Chưa khóa hành khách (hãy giơ tay trước camera để bắt đầu).")
+            if self._escort_mission_state != "IDLE":
+                reasons.append(f"Hệ thống đang bận thực hiện chuyến đi ({self._escort_mission_state}).")
+            return {
+                "ready": len(reasons) == 0,
+                "reasons": reasons,
+                "reason": reasons[0] if reasons else "Hệ thống Escort sẵn sàng"
+            }
+
         if hasattr(self, "_action_nav") and self._action_nav is not None:
             try:
                 if not self._action_nav.server_is_ready():
@@ -1085,6 +1561,8 @@ class RosRobotAdapter(BaseRobotAdapter):
         Nếu không thể lưu ra file YAML (ví dụ filesystem read-only), báo lỗi thực tế và không lưu vào bộ nhớ.
         File I/O được thực hiện ngoài self._lock (dưới self._io_lock) để không chặn watchdog hay các lệnh vận tốc.
         """
+        if getattr(self, "_escort_mode", False):
+            return {"success": False, "message": "Danh mục điểm đến ở chế độ Escort chỉ đọc từ ws; không cho phép sửa tại web."}
         dest_id = destination.get("id")
         name = destination.get("name")
         if not dest_id or not str(dest_id).strip():
@@ -1170,6 +1648,8 @@ class RosRobotAdapter(BaseRobotAdapter):
         - File I/O ngoài self._lock dưới self._io_lock.
         - Giao dịch an toàn: Chỉ commit bộ nhớ khi ghi file thành công.
         """
+        if getattr(self, "_escort_mode", False):
+            return {"success": False, "message": "Danh mục điểm đến ở chế độ Escort chỉ đọc từ ws; không cho phép xóa tại web."}
         dest_id = str(destination_id).strip()
         if not dest_id:
             return {"success": False, "message": "ID điểm đến không được để trống"}
@@ -1239,8 +1719,56 @@ class RosRobotAdapter(BaseRobotAdapter):
                 with self._lock:
                     self._pending_dest_modifications.discard(dest_id)
 
-    def start_navigation(self, destination_id: str, owner_id: str) -> Dict[str, Any]:
+    def start_navigation(
+        self,
+        destination_id: str,
+        owner_id: str,
+        client_request_id: Optional[str] = None,
+        allow_replace: bool = False
+    ) -> Dict[str, Any]:
         with self._lock:
+            # 0a. Chế độ Escort: chỉ chuyển tiếp ID điểm đến qua /voice/ui_request, không tự gọi Nav2
+            if getattr(self, "_escort_mode", False):
+                now_mono = time.monotonic()
+                ws_alive, _ = self._evaluate_escort_liveness_locked(now_mono)
+                if not ws_alive:
+                    return {"success": False, "message": "Mất kết nối tới hệ thống điều phối ws. Không thể gửi yêu cầu."}
+                if self._escort_catalog_stale:
+                    return {"success": False, "message": "Danh mục điểm đến từ ws đang cũ hoặc mất nguồn. Không thể khởi hành."}
+
+                if self._escort_active_mission:
+                    active_owner = self._resolve_escort_owner_locked(self._escort_active_mission)
+                    if active_owner and owner_id and owner_id != active_owner and not str(owner_id).startswith("admin"):
+                        return {"success": False, "message": "Robot đang thực hiện chuyến đi của hành khách khác."}
+
+                valid_dest = next(
+                    (d for d in self._destinations if d.get("id") == destination_id and d.get("enabled", True)),
+                    None
+                )
+                valid_cat = next(
+                    (c for c in self._escort_categories if c.get("id") == destination_id and c.get("enabled", True)),
+                    None
+                )
+                if not valid_dest and not valid_cat:
+                    return {"success": False, "message": "Không tìm thấy điểm đến hợp lệ trong danh mục hiện tại của ws."}
+
+                cid = self._next_escort_request_id_locked(client_request_id)
+                req_type = "replace_id" if allow_replace else "navigate_id"
+                payload = {
+                    "client_request_id": cid,
+                    "type": req_type,
+                    "destination_id": destination_id,
+                }
+                ok, info = self._publish_escort_ui_request_locked(payload, owner_id)
+                if not ok:
+                    return {"success": False, "message": info}
+                return {
+                    "success": True,
+                    "accepted": True,
+                    "client_request_id": cid,
+                    "message": "Đã gửi yêu cầu dẫn đường tới hệ thống điều phối ws."
+                }
+
             # 0. Tuyến tính hóa: Kiểm tra xem điểm đến có đang trong quá trình cập nhật hoặc lưu trữ file hay không
             pending_mods = getattr(self, "_pending_dest_modifications", set())
             if destination_id in pending_mods:
@@ -1561,6 +2089,11 @@ class RosRobotAdapter(BaseRobotAdapter):
     def pause_navigation(self) -> Dict[str, Any]:
         """Tạm dừng chuyến dẫn đường hiện tại (Admin only)."""
         with self._lock:
+            if getattr(self, "_escort_mode", False):
+                return {
+                    "success": False,
+                    "message": "Chế độ Escort không hỗ trợ tạm dừng (pause) qua web."
+                }
             # 1. Tránh lặp lệnh nếu đang trong quá trình dừng
             if self._navigation_state == "PAUSING":
                 return {
@@ -1617,6 +2150,11 @@ class RosRobotAdapter(BaseRobotAdapter):
     def resume_navigation(self) -> Dict[str, Any]:
         """Tiếp tục chuyến dẫn đường sau khi tạm dừng (Admin only)."""
         with self._lock:
+            if getattr(self, "_escort_mode", False):
+                return {
+                    "success": False,
+                    "message": "Chế độ Escort không hỗ trợ tiếp tục (resume) qua web."
+                }
             # 1. Kiểm tra trạng thái hiện tại
             # 1. Kiểm tra action client và ROS packages
             if not getattr(self, "_action_nav", None) or not HAS_NAV2_ACTION:
@@ -1725,8 +2263,39 @@ class RosRobotAdapter(BaseRobotAdapter):
                 "message": f"Đã tiếp nhận yêu cầu tiếp tục dẫn đường tới {dest_name}. Đang chờ Nav2 chấp thuận..."
             }
 
-    def cancel_navigation(self, owner_id: str, is_admin: bool = False) -> Dict[str, Any]:
+    def cancel_navigation(
+        self,
+        owner_id: str,
+        is_admin: bool = False,
+        client_request_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         with self._lock:
+            if getattr(self, "_escort_mode", False):
+                ws_alive, _ = self._evaluate_escort_liveness_locked(time.monotonic())
+                if not ws_alive:
+                    return {"success": False, "message": "Mất kết nối tới hệ thống điều phối ws."}
+
+                active_owner = self._resolve_escort_owner_locked(self._escort_active_mission) if self._escort_active_mission else self._owner_id
+                if not is_admin and active_owner and owner_id != active_owner:
+                    return {
+                        "success": False,
+                        "message": "Bạn không có quyền hủy chuyến dẫn đường của người dùng khác."
+                    }
+
+                cid = self._next_escort_request_id_locked(client_request_id)
+                payload = {
+                    "client_request_id": cid,
+                    "type": "cancel",
+                }
+                ok, info = self._publish_escort_ui_request_locked(payload, owner_id)
+                if not ok:
+                    return {"success": False, "message": info}
+                return {
+                    "success": True,
+                    "accepted": True,
+                    "client_request_id": cid,
+                    "message": "Đã gửi yêu cầu hủy chuyến tới hệ thống điều phối ws."
+                }
             # 1. Kiểm tra quyền sở hữu chuyến đi (Viewer chỉ điều khiển chuyến của mình, Admin quản lý tất cả)
             if not is_admin and self._owner_id and owner_id != self._owner_id:
                 return {
@@ -1887,6 +2456,11 @@ class RosRobotAdapter(BaseRobotAdapter):
         Có in-flight debounce, non-blocking check, timeout an toàn và liên kết phiên hành khách.
         """
         with self._lock:
+            if getattr(self, "_escort_mode", False):
+                return {
+                    "success": False,
+                    "message": "Microphone phần cứng chưa được bật trong chế độ Escort. Vui lòng nhập câu tiếng Việt."
+                }
             if getattr(self, "_voice_start_in_progress", False):
                 return {
                     "success": False,
@@ -2045,6 +2619,8 @@ class RosRobotAdapter(BaseRobotAdapter):
             return self._can_manual_control_locked(operator_id, require_consumer=True)
 
     def check_manual_timeout(self) -> None:
+        if getattr(self, "_escort_mode", False):
+            return
         with self._lock:
             if getattr(self, "_control_mode", "AUTO") != "MANUAL":
                 return
@@ -2072,6 +2648,8 @@ class RosRobotAdapter(BaseRobotAdapter):
 
     def set_manual_control(self, enable: bool, operator_id: str = "", force: bool = False) -> Dict[str, Any]:
         with self._lock:
+            if getattr(self, "_escort_mode", False):
+                return {"success": False, "message": "Điều khiển thủ công bị khóa hoàn toàn trong chế độ Escort."}
             if enable:
                 can_drive, reason = self._can_manual_control_locked(operator_id, require_consumer=False)
                 if not can_drive and not force:
@@ -2140,6 +2718,8 @@ class RosRobotAdapter(BaseRobotAdapter):
         hold_id: str = ""
     ) -> Dict[str, Any]:
         with self._lock:
+            if getattr(self, "_escort_mode", False):
+                return {"success": False, "message": "Phát lệnh vận tốc bị khóa hoàn toàn trong chế độ Escort."}
             if not hasattr(self, "_released_hold_ids"):
                 self._released_hold_ids = collections.OrderedDict()
 

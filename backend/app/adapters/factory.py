@@ -21,7 +21,13 @@ def get_robot_adapter() -> BaseRobotAdapter:
             logger.info("Đã khởi tạo RosRobotAdapter thành công với ROS 2 Jazzy.")
         except Exception as e:
             logger.error(f"Không thể khởi tạo RosRobotAdapter: {e}")
-            if settings.APP_ENV == "production":
+            is_escort = False
+            try:
+                from ..ros_config import get_ros_config
+                is_escort = get_ros_config().escort_mode
+            except Exception:
+                pass
+            if settings.APP_ENV == "production" or is_escort:
                 raise
             logger.warning("Đang chuyển sang dùng MockRobotAdapter làm fallback trong môi trường dev.")
             _adapter_instance = MockRobotAdapter()

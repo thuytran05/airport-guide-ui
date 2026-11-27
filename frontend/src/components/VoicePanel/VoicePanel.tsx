@@ -3,12 +3,16 @@ import { useRobot } from '../../contexts/RobotContext';
 import styles from './VoicePanel.module.css';
 
 export const VoicePanel: React.FC = () => {
-  const { status, startVoiceSession, confirmVoiceProposal, dismissVoiceProposal } = useRobot();
+  const { status, startVoiceSession, sendVoiceText, confirmVoiceProposal, dismissVoiceProposal } = useRobot();
   const [triggerError, setTriggerError] = useState<string | null>(null);
   const [isCalling, setIsCalling] = useState(false);
   const [isConfirming, setIsConfirming] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [textCommand, setTextCommand] = useState('');
+  const [isSendingText, setIsSendingText] = useState(false);
+  const [textFeedback, setTextFeedback] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
 
+  const isEscort = Boolean(status.escort?.enabled);
   const isAvailable = Boolean(status.voiceAvailable);
   const isBusy =
     status.voiceState === 'LISTENING' ||
@@ -59,6 +63,27 @@ export const VoicePanel: React.FC = () => {
     await dismissVoiceProposal();
   };
 
+  const handleSendTextSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = textCommand.trim();
+    if (!trimmed || isSendingText) return;
+    setIsSendingText(true);
+    setTextFeedback(null);
+    try {
+      const res = await sendVoiceText(trimmed);
+      if (res.success) {
+        setTextFeedback({ type: 'info', text: res.message || 'Đã gửi yêu cầu tới hệ thống xử lý ngôn ngữ.' });
+        setTextCommand('');
+      } else {
+        setTextFeedback({ type: 'error', text: res.message || 'Không thể gửi câu lệnh.' });
+      }
+    } catch (err: any) {
+      setTextFeedback({ type: 'error', text: err?.message || 'Lỗi khi gửi câu lệnh.' });
+    } finally {
+      setIsSendingText(false);
+    }
+  };
+
   const getStatusText = () => {
     if (!isAvailable) {
       return 'Tính năng trợ lý giọng nói hiện chưa sẵn sàng. Nút microphone tạm thời được khóa an toàn.';
@@ -106,8 +131,43 @@ export const VoicePanel: React.FC = () => {
 
       {!isAvailable && (
         <div className={styles.offlineBanner}>
-          <span>⚠️ Trợ lý giọng nói trên robot hiện chưa sẵn sàng. Nút microphone đã được khóa an toàn.</span>
+          <span>
+            {isEscort
+              ? 'ℹ️ Microphone phần cứng chưa được bật. Vui lòng nhập câu tiếng Việt bên dưới để gửi tới NLU.'
+              : '⚠️ Trợ lý giọng nói trên robot hiện chưa sẵn sàng. Nút microphone đã được khóa an toàn.'}
+          </span>
         </div>
+      )}
+
+      {isEscort && (
+        <form onSubmit={handleSendTextSubmit} className={styles.textNluForm}>
+          <label htmlFor="voiceTextNluInput" className={styles.textNluLabel}>
+            Nhập yêu cầu bằng tiếng Việt (NLU ws):
+          </label>
+          <div className={styles.textNluRow}>
+            <input
+              id="voiceTextNluInput"
+              type="text"
+              className={styles.textNluInput}
+              value={textCommand}
+              onChange={(e) => setTextCommand(e.target.value)}
+              placeholder="VD: Dẫn tôi tới cổng 15"
+              disabled={isSendingText || !status.escort?.ws_connected}
+            />
+            <button
+              type="submit"
+              className={styles.textNluBtn}
+              disabled={isSendingText || !textCommand.trim() || !status.escort?.ws_connected}
+            >
+              {isSendingText ? 'Đang gửi...' : 'Gửi'}
+            </button>
+          </div>
+          {textFeedback && (
+            <div className={textFeedback.type === 'error' ? styles.errorMessage : styles.infoMessage}>
+              <span>{textFeedback.text}</span>
+            </div>
+          )}
+        </form>
       )}
 
       <div className={styles.micSection}>

@@ -12,6 +12,12 @@ router = APIRouter(prefix="/api/robot", tags=["Robot Operations"])
 
 class NavigateRequest(BaseModel):
     destination_id: str
+    client_request_id: Optional[str] = None
+    allow_replace: bool = False
+
+class VoiceTextNluRequest(BaseModel):
+    text: str
+    client_request_id: Optional[str] = None
 
 class VoiceConfirmRequest(BaseModel):
     proposal_id: str
@@ -41,7 +47,9 @@ async def get_robot_status(
     st = adapter.get_status()
     owner_id = getattr(adapter, "get_owner_id", lambda: "")()
     is_admin = (current_user.role == UserRole.ADMIN)
-    st["has_active_trip"] = bool(owner_id)
+    escort_info = st.get("escort")
+    is_escort = bool(isinstance(escort_info, dict) and escort_info.get("enabled"))
+    st["has_active_trip"] = bool(owner_id or (is_escort and escort_info.get("active_mission") is not None))
     st["is_owner"] = bool((owner_id and current_user and current_user.id == owner_id) or is_admin)
 
     # Lọc riêng tư giọng nói
@@ -75,7 +83,10 @@ async def get_robot_status(
     can_manual_control = False
     manual_lock_reason = None
 
-    if current_user.role != UserRole.ADMIN:
+    if is_escort:
+        can_manual_control = False
+        manual_lock_reason = "Chế độ Escort đang bật: Điều khiển tay bị khóa hoàn toàn."
+    elif current_user.role != UserRole.ADMIN:
         can_manual_control = False
         manual_lock_reason = "Yêu cầu quyền Admin"
     elif st.get("navigation_state") in ("PENDING", "ACCEPTED", "NAVIGATING", "PAUSING", "PAUSED", "CANCELING") or st.get("has_goal"):
@@ -160,6 +171,8 @@ async def upsert_destination(
     adapter: BaseRobotAdapter = Depends(get_robot_adapter)
 ):
     """Thêm hoặc cập nhật điểm đến (chỉ dành cho Admin đã đăng nhập)"""
+    if getattr(adapter, "_escort_mode", False):
+        raise HTTPException(status_code=403, detail="Danh mục điểm đến ở chế độ Escort chỉ đọc từ ws.")
     res = await anyio.to_thread.run_sync(adapter.upsert_destination, req.model_dump())
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("message"))
@@ -172,6 +185,8 @@ async def delete_destination(
     adapter: BaseRobotAdapter = Depends(get_robot_adapter)
 ):
     """Xóa điểm đến theo ID (chỉ dành cho Admin đã đăng nhập)"""
+    if getattr(adapter, "_escort_mode", False):
+        raise HTTPException(status_code=403, detail="Danh mục điểm đến ở chế độ Escort chỉ đọc từ ws.")
     res = await anyio.to_thread.run_sync(adapter.delete_destination, destination_id)
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("message"))
@@ -187,7 +202,15 @@ async def start_navigation(
     Bắt đầu chuyến dẫn đường tới điểm đến.
     Hành khách hoặc Admin đều có quyền bắt đầu chuyến.
     """
-    res = adapter.start_navigation(destination_id=req.destination_id, owner_id=current_user.id)
+    if getattr(adapter, "_escort_mode", False):
+        res = adapter.start_navigation(
+            destination_id=req.destination_id,
+            owner_id=current_user.id,
+            client_request_id=req.client_request_id,
+            allow_replace=req.allow_replace,
+        )
+    else:
+        res = adapter.start_navigation(destination_id=req.destination_id, owner_id=current_user.id)
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("message"))
     return res
@@ -214,6 +237,8 @@ async def pause_navigation(
     """
     Tạm dừng chuyến dẫn đường hiện tại (chỉ dành cho Admin đã đăng nhập).
     """
+    if getattr(adapter, "_escort_mode", False):
+        raise HTTPException(status_code=400, detail="Chế độ Escort không hỗ trợ tạm dừng qua web.")
     res = adapter.pause_navigation()
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("message"))
@@ -227,7 +252,30 @@ async def resume_navigation(
     """
     Tiếp tục chuyến dẫn đường sau khi tạm dừng (chỉ dành cho Admin đã đăng nhập).
     """
+    if getattr(adapter, "_escort_mode", False):
+        raise HTTPException(status_code=400, detail="Chế độ Escort không hỗ trợ tiếp tục qua web.")
     res = adapter.resume_navigation()
+    if not res.get("success"):
+        raise HTTPException(status_code=400, detail=res.get("message"))
+    return res
+
+@router.post("/voice/text")
+async def send_voice_text(
+    req: VoiceTextNluRequest,
+    current_user: User = Depends(get_current_user),
+    adapter: BaseRobotAdapter = Depends(get_robot_adapter)
+):
+    """
+    Gửi nguyên câu tiếng Việt tới bộ NLU thật của ws (/voice/ui_request type=text_nlu).
+    Không chạy voice_matcher phía web trong chế độ Escort.
+    """
+    if not hasattr(adapter, "send_voice_text_nlu"):
+        raise HTTPException(status_code=400, detail="Adapter hiện tại không hỗ trợ gửi câu tiếng Việt tới NLU ws.")
+    res = adapter.send_voice_text_nlu(
+        text=req.text,
+        owner_id=current_user.id,
+        client_request_id=req.client_request_id,
+    )
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("message"))
     return res
@@ -343,6 +391,8 @@ async def set_manual_control(
     Chuyển đổi giữa chế độ AUTO và MANUAL qua ROS Service SetBool (Admin only).
     Phân biệt phiên đăng nhập bằng session_id.
     """
+    if getattr(adapter, "_escort_mode", False):
+        raise HTTPException(status_code=403, detail="Điều khiển thủ công bị khóa hoàn toàn trong chế độ Escort.")
     op_id = current_user.session_id or current_user.id
     res = adapter.set_manual_control(req.enable, operator_id=op_id)
     if not res.get("success"):
@@ -359,6 +409,8 @@ async def send_manual_velocity(
     Gửi lệnh vận tốc TwistStamped vào topic /airport/cmd_vel_manual (Admin only).
     Lệnh dừng (0, 0) luôn được chấp nhận từ bất kỳ Admin nào để bảo đảm an toàn.
     """
+    if getattr(adapter, "_escort_mode", False):
+        raise HTTPException(status_code=403, detail="Phát lệnh vận tốc bị khóa hoàn toàn trong chế độ Escort.")
     op_id = current_user.session_id or current_user.id
     res = adapter.send_manual_velocity(
         req.linear_x,

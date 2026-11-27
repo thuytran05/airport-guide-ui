@@ -28,8 +28,75 @@ export interface DestinationPose {
 export interface Destination {
   id: string;
   name: string;
+  description?: string;
+  category?: string;
+  enabled?: boolean;
+  aliases?: string[];
   map_id: string;
   pose: DestinationPose;
+}
+
+export interface EscortCategory {
+  id: string;
+  name: string;
+  description?: string;
+  enabled: boolean;
+  members: string[];
+}
+
+export interface EscortTrackingState {
+  state: string;
+  locked: boolean;
+  obs_fresh: boolean;
+  session_id: string | null;
+  reason_code: string;
+  target_distance_m?: number | null;
+  target_bearing_rad?: number | null;
+  stale: boolean;
+}
+
+export interface EscortMission {
+  mission_id: string;
+  client_request_id?: string | null;
+  request_id?: string | null;
+  destination_id: string;
+  destination_name: string;
+  session_id?: string | null;
+  goal_attempt_id?: string | null;
+  nav2_uuid?: string | null;
+  status: string;
+  reason?: string | null;
+  abort_request_id?: string | null;
+  finished_at?: number | null;
+}
+
+export interface EscortFeedback {
+  event: string;
+  status: string;
+  client_request_id?: string;
+  request_id?: string | null;
+  mission_id?: string;
+  destination_id?: string | null;
+  destination_name?: string | null;
+  message?: string;
+  duplicate?: boolean;
+  received_at?: number;
+}
+
+export interface EscortStatus {
+  enabled: boolean;
+  ws_connected: boolean;
+  catalog_read_only: boolean;
+  catalog_stale: boolean;
+  catalog_source_file?: string | null;
+  categories: EscortCategory[];
+  supported_actions: string[];
+  mission_state: string;
+  active_mission: EscortMission | null;
+  last_terminal_mission: EscortMission | null;
+  recent_requests: Record<string, any>[];
+  last_feedback: EscortFeedback | null;
+  tracking: EscortTrackingState;
 }
 
 // 3. Trạng thái Robot (Khớp với ROS RobotState.msg & Telemetry)
@@ -102,7 +169,9 @@ export interface RobotStatus {
   readiness?: {
     ready: boolean;
     reasons: string[];
+    reason?: string;
   } | null;
+  escort?: EscortStatus | null;
   lastUpdated: number;
 }
 

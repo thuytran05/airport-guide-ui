@@ -128,7 +128,13 @@ async def telemetry_broadcaster_loop():
                 can_manual_control = False
                 manual_lock_reason = None
 
-                if user.role != UserRole.ADMIN:
+                escort_info = status.get("escort")
+                is_escort = bool(isinstance(escort_info, dict) and escort_info.get("enabled"))
+
+                if is_escort:
+                    can_manual_control = False
+                    manual_lock_reason = "Chế độ Escort đang bật: Điều khiển tay bị khóa hoàn toàn."
+                elif user.role != UserRole.ADMIN:
                     can_manual_control = False
                     manual_lock_reason = "Yêu cầu quyền Admin"
                 elif status.get("navigation_state") in ("PENDING", "ACCEPTED", "NAVIGATING", "PAUSING", "PAUSED", "CANCELING") or status.get("has_goal"):
@@ -170,7 +176,7 @@ async def telemetry_broadcaster_loop():
                         "goal_id": status["goal_id"],
                         "trip_id": status.get("trip_id", ""),
                         "destination_id": status["destination_id"],
-                        "has_active_trip": bool(owner_id),
+                        "has_active_trip": bool(owner_id or (is_escort and escort_info.get("active_mission") is not None)),
                         "is_owner": is_owner,
                         "distance_remaining": status.get("distance_remaining"),
                         "estimated_time_remaining": status.get("estimated_time_remaining"),
@@ -190,6 +196,7 @@ async def telemetry_broadcaster_loop():
                         "is_manual_controller": is_manual_controller,
                         "manual_lock_reason": manual_lock_reason,
                         "readiness": status.get("readiness"),
+                        "escort": escort_info,
                     }
                 }
 

@@ -32,6 +32,9 @@ export default function AdminDashboard() {
   const [controlMsg, setControlMsg] = useState<string | null>(null);
   const [mapMode, setMapMode] = useState<MapBackgroundMode>('ros');
 
+  const escort = status.escort;
+  const isEscort = Boolean(escort?.enabled);
+
   // Điều khiển dẫn đường Nav2 phía Admin
   const [selectedNavDestId, setSelectedNavDestId] = useState('');
   const [navActionMsg, setNavActionMsg] = useState<string | null>(null);
@@ -479,7 +482,9 @@ export default function AdminDashboard() {
     if (!res.success) {
       setNavActionMsg(`❌ ${res.message || 'Không thể bắt đầu dẫn đường.'}`);
     } else {
-      setNavActionMsg(`✅ ${res.message || 'Đã gửi lệnh dẫn đường tới Nav2.'}`);
+      setNavActionMsg(
+        `✅ ${res.message || (isEscort ? 'Đã gửi yêu cầu dẫn đường tới hệ thống ws.' : 'Đã gửi lệnh dẫn đường tới Nav2.')}`
+      );
     }
   };
 
@@ -767,13 +772,19 @@ export default function AdminDashboard() {
 
             {controlMsg && <div className={styles.mapBannerError}>{controlMsg}</div>}
 
-            {isOccupiedByOther && (
+            {isEscort && (
+              <div className={styles.mapBannerWarn}>
+                🛡️ Chế độ <strong>Escort</strong> đang bật: Điều khiển tay bị khóa hoàn toàn (an toàn do hệ thống <code>ws</code> quản lý).
+              </div>
+            )}
+
+            {!isEscort && isOccupiedByOther && (
               <div className={styles.mapBannerWarn}>
                 🔒 Quyền điều khiển tay đang thuộc về một phiên Admin khác. Bạn có thể theo dõi hoặc bấm nút &ldquo;Dừng&rdquo; trên bàn điều khiển để dừng khẩn cấp an toàn.
               </div>
             )}
 
-            {!hasConsumer && (
+            {!isEscort && !hasConsumer && (
               <div className={styles.mapBannerWarn}>
                 ⚠️ Đường lệnh điều khiển tay tới Gazebo (<code>/cmd_vel</code>) chưa có consumer tiếp nhận. Các nút điều khiển được khóa an toàn.
               </div>
@@ -786,16 +797,17 @@ export default function AdminDashboard() {
                 destinations={destinations}
                 selectedDestinationId={selectedNavDestId}
                 path={path}
-                isSelectingCoordinate={isPickingCoord}
+                isSelectingCoordinate={!isEscort && isPickingCoord}
                 onCoordinateSelect={handleCoordinateSelect}
                 onPickingGuide={(msg) => setDestMsg(`ℹ️ ${msg}`)}
-                previewPoint={previewPoint}
+                previewPoint={!isEscort ? previewPoint : null}
                 onDestinationSelect={(id) => {
                   if (!isNavigating) setSelectedNavDestId(id);
                 }}
               />
 
-              {/* D-pad 5 nút phủ góc dưới phải bản đồ (Nền trong suốt, nút 36px) */}
+              {/* D-pad 5 nút phủ góc dưới phải bản đồ (ẩn trong chế độ Escort) */}
+              {!isEscort && (
               <div
                 className={`${styles.dpadOverlay} ${!canDrive ? styles.dpadDisabled : ''}`}
                 title={
@@ -937,6 +949,7 @@ export default function AdminDashboard() {
                   </button>
                 </div>
               </div>
+              )}
             </div>
           </div>
 
@@ -1056,30 +1069,32 @@ export default function AdminDashboard() {
                   </div>
                 )}
                 <div className={styles.navActions}>
-                  {isPaused ? (
-                    <button
-                      type="button"
-                      className={styles.adminResumeBtn}
-                      onClick={handleAdminResume}
-                      disabled={isNavSubmitting || isManual || isDrivingNow || !status.isConnected}
-                      title={
-                        isManual || isDrivingNow
-                          ? 'Khóa an toàn: Thả nút điều khiển tay để tiếp tục dẫn đường'
-                          : 'Tiếp tục dẫn đường tới điểm đến hiện tại'
-                      }
-                    >
-                      {isNavSubmitting ? 'Đang gửi lệnh tiếp tục...' : 'TIẾP TỤC DẪN ĐƯỜNG'}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className={styles.adminPauseBtn}
-                      onClick={handleAdminPause}
-                      disabled={isNavSubmitting || isCanceling || isPausing || status.navigationState === 'PENDING'}
-                      title="Tạm dừng robot tại vị trí hiện tại"
-                    >
-                      {isPausing ? 'ĐANG TẠM DỪNG...' : 'TẠM DỪNG'}
-                    </button>
+                  {(!isEscort || (escort?.supported_actions || []).includes('pause')) && (
+                    isPaused ? (
+                      <button
+                        type="button"
+                        className={styles.adminResumeBtn}
+                        onClick={handleAdminResume}
+                        disabled={isNavSubmitting || isManual || isDrivingNow || !status.isConnected}
+                        title={
+                          isManual || isDrivingNow
+                            ? 'Khóa an toàn: Thả nút điều khiển tay để tiếp tục dẫn đường'
+                            : 'Tiếp tục dẫn đường tới điểm đến hiện tại'
+                        }
+                      >
+                        {isNavSubmitting ? 'Đang gửi lệnh tiếp tục...' : 'TIẾP TỤC DẪN ĐƯỜNG'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className={styles.adminPauseBtn}
+                        onClick={handleAdminPause}
+                        disabled={isNavSubmitting || isCanceling || isPausing || status.navigationState === 'PENDING'}
+                        title="Tạm dừng robot tại vị trí hiện tại"
+                      >
+                        {isPausing ? 'ĐANG TẠM DỪNG...' : 'TẠM DỪNG'}
+                      </button>
+                    )
                   )}
                   <button
                     type="button"
@@ -1178,7 +1193,66 @@ export default function AdminDashboard() {
             {navActionMsg && <div className={styles.feedbackMsg}>{navActionMsg}</div>}
           </div>
 
-          {/* Form thêm/sửa điểm đến */}
+          {isEscort && escort && (
+            <div className={styles.card}>
+              <div className={styles.cardHeader}>
+                <h2 className={styles.cardTitle}>Giám Sát Escort (ws)</h2>
+                <span className={styles.draftBadge}>
+                  {escort.ws_connected ? '🟢 WS ONLINE' : '🔴 WS OFFLINE'}
+                </span>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', color: '#334155' }}>
+                <div>
+                  <strong>Catalog:</strong> {escort.catalog_source_file || 'Chưa nhận'}{' '}
+                  {escort.catalog_stale ? '(Cũ / Mất nguồn)' : '(Đọc từ ws)'}
+                </div>
+                <div>
+                  <strong>Tracking:</strong> {escort.tracking.state} | locked=
+                  {String(escort.tracking.locked)} | obs_fresh={String(escort.tracking.obs_fresh)}
+                  {escort.tracking.reason_code ? ` (${escort.tracking.reason_code})` : ''}
+                </div>
+                <div>
+                  <strong>Tracking Session ID:</strong>{' '}
+                  <code>{escort.tracking.session_id || 'N/A'}</code>
+                </div>
+                <div>
+                  <strong>Voice / Mission State:</strong> {escort.mission_state}
+                </div>
+                {escort.active_mission && (
+                  <>
+                    <div>
+                      <strong>Mission ID:</strong> <code>{escort.active_mission.mission_id}</code>
+                    </div>
+                    <div>
+                      <strong>Client Request ID:</strong>{' '}
+                      <code>{escort.active_mission.client_request_id || 'N/A'}</code>
+                    </div>
+                    <div>
+                      <strong>Goal Attempt ID:</strong>{' '}
+                      <code>{escort.active_mission.goal_attempt_id || 'N/A'}</code>
+                    </div>
+                    <div>
+                      <strong>Nav2 UUID:</strong>{' '}
+                      <code>{escort.active_mission.nav2_uuid || 'N/A'}</code>
+                    </div>
+                  </>
+                )}
+                {!escort.active_mission && escort.last_terminal_mission && (
+                  <div>
+                    <strong>Chuyến cuối:</strong> {escort.last_terminal_mission.status}{' '}
+                    ({escort.last_terminal_mission.reason || 'OK'}) —{' '}
+                    <code>{escort.last_terminal_mission.mission_id}</code>
+                    {escort.last_terminal_mission.abort_request_id
+                      ? ` | abort=${escort.last_terminal_mission.abort_request_id}`
+                      : ''}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Form thêm/sửa điểm đến (ẩn trong chế độ Escort vì catalog chỉ đọc từ ws) */}
+          {!isEscort && (
           <div className={styles.card}>
             <div className={styles.cardHeader}>
               <h2 className={styles.cardTitle}>Thêm / Cập Nhật Điểm Đến</h2>
@@ -1276,16 +1350,23 @@ export default function AdminDashboard() {
               </button>
             </form>
           </div>
+          )}
 
           {/* Card Quản lý danh sách điểm đến đã lưu */}
           <div className={styles.card}>
             <div className={styles.cardHeader}>
-              <h2 className={styles.cardTitle}>Danh Sách Điểm Đến ({destinations.length})</h2>
+              <h2 className={styles.cardTitle}>
+                Danh Sách Điểm Đến ({destinations.length}){isEscort ? ' — Chỉ đọc (ws)' : ''}
+              </h2>
             </div>
             {deleteSuccessMsg && <div className={styles.copySuccessMsg}>{deleteSuccessMsg}</div>}
             {deleteActionError && <div className={styles.errorText}>{deleteActionError}</div>}
             {destinations.length === 0 ? (
-              <p className={styles.helpText}>Chưa có điểm đến nào trong hệ thống. Hãy thêm điểm đến ở form trên.</p>
+              <p className={styles.helpText}>
+                {isEscort
+                  ? 'Chưa nhận được danh mục điểm đến từ ws.'
+                  : 'Chưa có điểm đến nào trong hệ thống. Hãy thêm điểm đến ở form trên.'}
+              </p>
             ) : (
               <div className={styles.destManageList}>
                 {destinations.map((d) => (
@@ -1297,6 +1378,7 @@ export default function AdminDashboard() {
                         ({d.pose.position.x.toFixed(1)}m, {d.pose.position.y.toFixed(1)}m)
                       </span>
                     </div>
+                    {!isEscort && (
                     <div className={styles.destManageActions}>
                       <button
                         type="button"
@@ -1316,6 +1398,7 @@ export default function AdminDashboard() {
                         Xóa
                       </button>
                     </div>
+                    )}
                   </div>
                 ))}
               </div>

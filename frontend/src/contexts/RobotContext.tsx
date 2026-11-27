@@ -18,7 +18,8 @@ interface RobotContextType {
   refreshMap: () => Promise<void>;
   refreshDestinations: () => Promise<void>;
   refreshEvents: () => Promise<void>;
-  startNavigation: (destinationId: string) => Promise<{ success: boolean; message?: string }>;
+  startNavigation: (destinationId: string, options?: { clientRequestId?: string; allowReplace?: boolean }) => Promise<{ success: boolean; message?: string; client_request_id?: string }>;
+  sendVoiceText: (text: string, clientRequestId?: string) => Promise<{ success: boolean; message?: string; client_request_id?: string }>;
   cancelNavigation: () => Promise<{ success: boolean; message?: string }>;
   pauseNavigation: () => Promise<{ success: boolean; message?: string }>;
   resumeNavigation: () => Promise<{ success: boolean; message?: string }>;
@@ -59,6 +60,7 @@ const DEFAULT_STATUS: RobotStatus = {
   manualConsumerAvailable: false,
   manualOperatorId: null,
   readiness: null,
+  escort: null,
   lastUpdated: 0,
 };
 
@@ -259,6 +261,7 @@ export function RobotProvider({ children }: { children: ReactNode }) {
             isManualController: rob.is_manual_controller ?? false,
             manualLockReason: rob.manual_lock_reason ?? null,
             readiness: rob.readiness ?? null,
+            escort: rob.escort ?? null,
             lastUpdated: rob.last_updated || Date.now(),
           });
 
@@ -317,15 +320,27 @@ export function RobotProvider({ children }: { children: ReactNode }) {
   }, [effectiveToken, currentUser?.role, refreshDestinations, fetchMapData, refreshEvents]);
 
   // 4. Các hàm nghiệp vụ (REST calls)
-  const startNavigation = async (destinationId: string) => {
+  const reqSeqRef = useRef(0);
+  const nextClientRequestId = () => {
+    reqSeqRef.current += 1;
+    return `ui-req-${Date.now()}-${reqSeqRef.current}`;
+  };
+
+  const startNavigation = async (
+    destinationId: string,
+    options?: { clientRequestId?: string; allowReplace?: boolean }
+  ) => {
     try {
       if (!token) {
         await apiClient.ensurePassengerToken();
       }
-      const res = await apiClient.post<{ success: boolean; message?: string }>('/api/robot/navigate', {
+      const clientRequestId = options?.clientRequestId || nextClientRequestId();
+      const res = await apiClient.post<{ success: boolean; message?: string; client_request_id?: string }>('/api/robot/navigate', {
         destination_id: destinationId,
+        client_request_id: clientRequestId,
+        allow_replace: Boolean(options?.allowReplace),
       });
-      if (res && res.success) {
+      if (res && res.success && !status.escort?.enabled) {
         setStatus((prev) => ({
           ...prev,
           isOwner: true,
@@ -334,6 +349,22 @@ export function RobotProvider({ children }: { children: ReactNode }) {
           navigationState: prev.navigationState === 'IDLE' ? 'PENDING' : prev.navigationState,
         }));
       }
+      return res;
+    } catch (err: any) {
+      return { success: false, message: err.message };
+    }
+  };
+
+  const sendVoiceText = async (text: string, clientRequestId?: string) => {
+    try {
+      if (!token) {
+        await apiClient.ensurePassengerToken();
+      }
+      const cid = clientRequestId || nextClientRequestId();
+      const res = await apiClient.post<{ success: boolean; message?: string; client_request_id?: string }>('/api/robot/voice/text', {
+        text,
+        client_request_id: cid,
+      });
       return res;
     } catch (err: any) {
       return { success: false, message: err.message };
@@ -469,6 +500,7 @@ export function RobotProvider({ children }: { children: ReactNode }) {
         refreshDestinations,
         refreshEvents,
         startNavigation,
+        sendVoiceText,
         cancelNavigation,
         pauseNavigation,
         resumeNavigation,

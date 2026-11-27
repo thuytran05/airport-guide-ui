@@ -38,7 +38,8 @@ class RosConfig:
     def __init__(self, config_path: Optional[str] = None):
         self.config_path = self._resolve_config_path(config_path)
         self.raw_data = self._load_yaml(self.config_path)
-        self.active_profile = self.raw_data.get("active_profile", "sim")
+        env_profile = os.getenv("ROBOT_PROFILE", "").strip()
+        self.active_profile = env_profile if env_profile else self.raw_data.get("active_profile", "sim")
         self.merged_config = self._build_merged_config()
         self._validate()
 
@@ -91,7 +92,8 @@ class RosConfig:
             "velocity_limits": self.raw_data.get("velocity_limits", {}),
             "destinations_storage_path": self.raw_data.get("destinations_storage_path", "data/destinations.yaml"),
             "destinations_seed_path": self.raw_data.get("destinations_seed_path", "config/destinations.yaml"),
-            "use_sim_time": False
+            "use_sim_time": False,
+            "escort_mode": self.raw_data.get("escort_mode", False)
         }
 
         profiles = self.raw_data.get("profiles", {})
@@ -109,7 +111,18 @@ class RosConfig:
             raise ValueError("Thiếu khối cấu hình 'topics'.")
         
         # Kiểm tra các topic cốt lõi
-        required_topics = ["map", "robot_pose", "robot_state", "destinations"]
+        if self.escort_mode:
+            required_topics = [
+                "map",
+                "robot_pose",
+                "escort_places_catalog",
+                "escort_ui_status",
+                "escort_tracking_session",
+                "escort_ui_request",
+            ]
+        else:
+            required_topics = ["map", "robot_pose", "robot_state", "destinations"]
+
         for topic_key in required_topics:
             if topic_key not in self.merged_config["topics"]:
                 raise ValueError(f"Thiếu định nghĩa topic bắt buộc '{topic_key}' trong file cấu hình.")
@@ -117,10 +130,11 @@ class RosConfig:
             if not topic.get("name") or not topic.get("type"):
                 raise ValueError(f"Topic '{topic_key}' thiếu thuộc tính 'name' hoặc 'type'.")
 
-        # Kiểm tra action navigate
-        actions = self.merged_config.get("actions", {})
-        if "navigate" not in actions:
-            raise ValueError("Thiếu action 'navigate' trong khối cấu hình 'actions'.")
+        # Kiểm tra action navigate (chỉ bắt buộc ngoài chế độ escort)
+        if not self.escort_mode:
+            actions = self.merged_config.get("actions", {})
+            if "navigate" not in actions:
+                raise ValueError("Thiếu action 'navigate' trong khối cấu hình 'actions'.")
 
     def get_topic(self, key: str) -> Optional[InterfaceEntry]:
         t = self.merged_config.get("topics", {}).get(key)
@@ -156,6 +170,10 @@ class RosConfig:
     @property
     def use_sim_time(self) -> bool:
         return self.merged_config.get("use_sim_time", False)
+
+    @property
+    def escort_mode(self) -> bool:
+        return bool(self.merged_config.get("escort_mode", False))
 
     @property
     def ros_domain_id(self) -> int:

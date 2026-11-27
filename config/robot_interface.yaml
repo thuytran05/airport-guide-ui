@@ -314,3 +314,138 @@ profiles:
     internal_sources:
       lidar_scan: "/scan"
       hardware_diagnostics: "/diagnostics"
+
+  # Profile dành cho chế độ Escort (Thin Web Client phối hợp với ws: airport_robot_voice + person_tracking)
+  # Khi bật profile này, backend web KHÔNG tạo NavigateToPose ActionClient, KHÔNG tạo publisher cmd_vel,
+  # KHÔNG đọc/ghi file destinations.yaml và chỉ giao tiếp qua hợp đồng topic của ws.
+  escort:
+    escort_mode: true
+    use_sim_time: true
+    connection:
+      ros_domain_id: 44
+    topics:
+      clock:
+        name: "/clock"
+        type: "rosgraph_msgs/msg/Clock"
+        direction: "subscribe"
+        enabled: true
+        required: false
+        qos:
+          reliability: "best_effort"
+          durability: "volatile"
+          depth: 1
+        description: "Xung nhịp mô phỏng thời gian từ Gazebo"
+      path:
+        name: "/plan"
+        type: "nav_msgs/msg/Path"
+        direction: "subscribe"
+        enabled: true
+        required: false
+        qos:
+          reliability: "reliable"
+          durability: "volatile"
+          depth: 1
+        description: "Đường đi quy hoạch toàn cục từ Nav2 planner"
+      robot_state:
+        enabled: false
+        required: false
+      destinations:
+        enabled: false
+        required: false
+      voice_state:
+        enabled: false
+        required: false
+      alerts:
+        enabled: false
+        required: false
+      cmd_vel_manual:
+        enabled: false
+        required: false
+      escort_places_catalog:
+        name: "/voice/places_catalog"
+        type: "std_msgs/msg/String"
+        direction: "subscribe"
+        enabled: true
+        required: true
+        qos:
+          reliability: "reliable"
+          durability: "transient_local"
+          depth: 1
+        description: "Danh mục điểm đến chỉ đọc từ ws"
+      escort_ui_status:
+        name: "/voice/ui_status"
+        type: "std_msgs/msg/String"
+        direction: "subscribe"
+        enabled: true
+        required: true
+        qos:
+          reliability: "reliable"
+          durability: "transient_local"
+          depth: 1
+        description: "Trạng thái tổng hợp của Voice & Mission cho UI"
+      escort_nav_state:
+        name: "/voice/nav_state"
+        type: "std_msgs/msg/String"
+        direction: "subscribe"
+        enabled: true
+        required: true
+        qos:
+          reliability: "reliable"
+          durability: "transient_local"
+          depth: 1
+        description: "Heartbeat & trạng thái chi tiết của nav_command_node"
+      escort_nav_status:
+        name: "/voice/nav_status"
+        type: "std_msgs/msg/String"
+        direction: "subscribe"
+        enabled: true
+        required: false
+        qos:
+          reliability: "reliable"
+          durability: "transient_local"
+          depth: 1
+        description: "Sự kiện vòng đời điều hướng từ ws"
+      escort_tracking_session:
+        name: "/tracking/session_state"
+        type: "std_msgs/msg/String"
+        direction: "subscribe"
+        enabled: true
+        required: true
+        qos:
+          reliability: "reliable"
+          durability: "transient_local"
+          depth: 1
+        description: "Trạng thái khóa hành khách từ tracking_manager"
+      escort_ui_request:
+        name: "/voice/ui_request"
+        type: "std_msgs/msg/String"
+        direction: "publish"
+        enabled: true
+        required: true
+        qos:
+          reliability: "reliable"
+          durability: "volatile"
+          depth: 10
+        description: "Cổng nhận lệnh chính thức từ Thin Web Client"
+      escort_voice_feedback:
+        name: "/voice/feedback"
+        type: "std_msgs/msg/String"
+        direction: "subscribe"
+        enabled: true
+        required: false
+        qos:
+          reliability: "reliable"
+          durability: "volatile"
+          depth: 10
+        description: "Luồng sự kiện phản hồi tức thời từ Voice"
+    services:
+      voice_start:
+        enabled: false
+      set_manual_control:
+        enabled: false
+      destinations_upsert:
+        enabled: false
+    actions:
+      navigate:
+        enabled: false
+        required: false

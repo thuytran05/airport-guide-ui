@@ -1,0 +1,358 @@
+import json
+import time
+import threading
+import collections
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.ros_config import RosConfig
+from app.adapters.factory import get_robot_adapter
+from app.adapters.ros_adapter import RosRobotAdapter
+from app.auth.security import create_access_token
+from app.auth.models import UserRole
+
+
+class DummyStringMsg:
+    def __init__(self, data: str):
+        self.data = data
+
+
+class DummyPublisher:
+    def __init__(self):
+        self.published = []
+
+    def publish(self, msg):
+        self.published.append(json.loads(msg.data))
+
+
+def _create_isolated_escort_adapter() -> RosRobotAdapter:
+    ad = object.__new__(RosRobotAdapter)
+    ad._lock = threading.RLock()
+    ad._io_lock = threading.Lock()
+    ad._cfg = RosConfig()
+    ad._escort_mode = True
+    ad._control_mode = "AUTO"
+    ad._navigation_state = "IDLE"
+    ad._has_goal = False
+    ad._goal_id = ""
+    ad._trip_id = ""
+    ad._destination_id = ""
+    ad._voice_state = "IDLE"
+    ad._voice_transcript = None
+    ad._voice_response = None
+    ad._voice_start_in_progress = False
+    ad._voice_proposal = None
+    ad._voice_requester_id = ""
+    ad._voice_session_id = ""
+    ad._message = "Đang kết nối tới ws..."
+    ad._destinations = []
+    ad._destinations_version = 0
+    ad._pending_dest_modifications = set()
+    ad._occupancy_grid_data = None
+    ad._alerts = []
+    ad._path = None
+    ad._path_version = 0
+    ad._current_goal_handle = None
+    ad._current_target_pose = None
+    ad._current_goal_dispatch_time = 0.0
+    ad._active_request_id = ""
+    ad._cancel_requested_for = None
+    ad._pause_requested_for = None
+    ad._owner_id = ""
+    ad._distance_remaining = None
+    ad._estimated_time_remaining = None
+    ad._number_of_recoveries = 0
+    ad._nav2_has_active_goal = False
+    ad._nav2_action_status_received = False
+    ad._pose = {"x": 0.0, "y": 0.0, "theta": 0.0}
+    ad._pose_frame_id = "map"
+    ad._pose_stamp = {"sec": 1, "nanosec": 0}
+    ad._battery_percent = None
+    ad._is_connected = False
+    ad._last_pose_time = time.time()
+    ad._last_clock_sec = 10.0
+    ad._last_clock_monotonic = time.monotonic()
+    ad._clock_stalled = False
+    ad._sim_restarted = False
+    ad._pose_epoch = 0
+    ad._pose_received_epoch = 0
+    ad._map_version = "map-v1"
+    ad._map_png = b"png"
+    ad._map_meta = None
+    ad._disposed = False
+    ad._action_nav = None
+    ad._pub_cmd_vel = None
+    ad._cli_voice_start = None
+    ad._cli_set_manual = None
+    ad._cli_upsert_dest = None
+    ad._manual_operator_id = None
+    ad._active_hold_id = None
+    ad._released_hold_ids = collections.OrderedDict()
+    ad._last_manual_seq = 0
+    ad._current_manual_twist = (0.0, 0.0)
+    ad._last_manual_cmd_time = 0.0
+
+    ad._init_escort_state_locked()
+    ad._pub_escort_ui_request = DummyPublisher()
+    return ad
+
+
+def test_escort_ros_config_profile(monkeypatch):
+    monkeypatch.setenv("ROBOT_PROFILE", "escort")
+    cfg = RosConfig()
+    assert cfg.active_profile == "escort"
+    assert cfg.escort_mode is True
+    assert cfg.ros_domain_id == 44
+    assert cfg.use_sim_time is True
+    assert cfg.get_action("navigate").enabled is False
+    assert cfg.get_topic("cmd_vel_manual").enabled is False
+    assert cfg.get_topic("escort_places_catalog").name == "/voice/places_catalog"
+    assert cfg.get_topic("escort_ui_request").name == "/voice/ui_request"
+
+
+def test_escort_adapter_blocks_direct_control_and_routes_requests(monkeypatch):
+    monkeypatch.setenv("ROBOT_PROFILE", "escort")
+    ad = _create_isolated_escort_adapter()
+
+    # 1. Không khởi tạo Nav2 ActionClient hay cmd_vel publisher hay đọc YAML
+    assert ad._action_nav is None
+    assert ad._pub_cmd_vel is None
+    assert ad.get_destinations() == []
+    assert ad.is_manual_consumer_available() is False
+    assert ad.is_voice_available() is False
+
+    # 2. Chặn tất cả các đường điều khiển độc lập kể cả với Admin
+    assert ad.set_manual_control(True, operator_id="admin")["success"] is False
+    assert ad.send_manual_velocity(0.2, 0.0, operator_id="admin")["success"] is False
+    assert ad.pause_navigation()["success"] is False
+    assert ad.resume_navigation()["success"] is False
+    assert ad.upsert_destination({"id": "x", "name": "X", "pose": {}})["success"] is False
+    assert ad.delete_destination("x")["success"] is False
+    assert ad.start_voice_session("passenger")["success"] is False
+
+    # 3. Nhận catalog & ui_status & tracking từ ws
+    catalog_payload = {
+        "schema_version": "1.0",
+        "read_only": True,
+        "source_file": "places_sim.json",
+        "default_frame_id": "map",
+        "places": [
+            {
+                "id": "gate_15",
+                "name": "Cổng số 15",
+                "category": "gate",
+                "enabled": True,
+                "frame_id": "map",
+                "x": 2.0,
+                "y": -0.5,
+                "yaw": 0.0,
+                "aliases": ["cổng 15"],
+            }
+        ],
+        "categories": [
+            {"id": "toilet", "name": "Nhà vệ sinh", "enabled": True, "members": ["toilet_1"]}
+        ],
+    }
+    ad._on_escort_places_catalog(DummyStringMsg(json.dumps(catalog_payload)))
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+        "mission_state": "IDLE",
+        "enable_escort": True,
+        "supported_actions": ["navigate_id", "text_nlu", "cancel", "replace_id"],
+        "active_mission": None,
+        "last_terminal_mission": None,
+        "recent_requests": [],
+    })))
+    ad._on_escort_tracking_session(DummyStringMsg(json.dumps({
+        "state": "IDLE",
+        "locked": False,
+        "obs_fresh": True,
+        "session_id": None,
+        "reason_code": "NO_HAND_RAISE",
+    })))
+
+    dests = ad.get_destinations()
+    assert len(dests) == 1
+    assert dests[0]["id"] == "gate_15"
+    assert dests[0]["name"] == "Cổng số 15"
+
+    # 4. Từ chối trước khóa: gửi navigate_id sang ws, ws phát feedback REJECTED
+    res_req = ad.start_navigation("gate_15", owner_id="pax_1", client_request_id="req-before-lock")
+    assert res_req["success"] is True
+    assert res_req["client_request_id"] == "req-before-lock"
+    # HTTP thành công KHÔNG tự chuyển sang NAVIGATING!
+    assert ad.get_status()["navigation_state"] == "IDLE"
+    assert ad._pub_escort_ui_request.published[-1] == {
+        "client_request_id": "req-before-lock",
+        "type": "navigate_id",
+        "destination_id": "gate_15",
+    }
+
+    ad._on_escort_voice_feedback(DummyStringMsg(json.dumps({
+        "event": "REJECTED",
+        "status": "ESCORT_NOT_LOCKED",
+        "client_request_id": "req-before-lock",
+        "speech_text": "Vui lòng giơ tay trước camera.",
+    })))
+    st = ad.get_status()
+    assert st["escort"]["last_feedback"]["event"] == "REJECTED"
+    assert st["escort"]["last_feedback"]["status"] == "ESCORT_NOT_LOCKED"
+
+    # 5. Double-click / retry gửi cùng client_request_id giữ nguyên ID
+    ad.start_navigation("gate_15", owner_id="pax_1", client_request_id="req-dup-1")
+    ad.start_navigation("gate_15", owner_id="pax_1", client_request_id="req-dup-1")
+    assert ad._pub_escort_ui_request.published[-1]["client_request_id"] == "req-dup-1"
+    assert ad._pub_escort_ui_request.published[-2]["client_request_id"] == "req-dup-1"
+
+    # 6. Gửi câu tiếng Việt nguyên văn tới NLU ws (không chạy voice_matcher)
+    res_nlu = ad.send_voice_text_nlu("Dẫn tôi tới cổng 15", owner_id="pax_1", client_request_id="req-nlu-1")
+    assert res_nlu["success"] is True
+    assert ad._pub_escort_ui_request.published[-1] == {
+        "client_request_id": "req-nlu-1",
+        "type": "text_nlu",
+        "text": "Dẫn tôi tới cổng 15",
+    }
+
+
+def test_escort_two_users_late_terminal_stale_tracking_and_disconnect(monkeypatch):
+    monkeypatch.setenv("ROBOT_PROFILE", "escort")
+    ad = _create_isolated_escort_adapter()
+    ad._on_escort_places_catalog(DummyStringMsg(json.dumps({
+        "places": [{"id": "gate_15", "name": "Cổng 15", "x": 1.0, "y": 2.0, "yaw": 0.0, "enabled": True}],
+        "categories": [],
+    })))
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+        "mission_state": "IDLE",
+        "supported_actions": ["navigate_id", "text_nlu", "cancel", "replace_id"],
+        "active_mission": None,
+    })))
+
+    # User A bắt đầu chuyến
+    res_a = ad.start_navigation("gate_15", owner_id="pax_A", client_request_id="req-A-1")
+    assert res_a["success"] is True
+
+    # ws xác nhận active_mission cho req-A-1
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+        "mission_state": "NAVIGATING",
+        "active_mission": {
+            "mission_id": "mis_2",
+            "client_request_id": "req-A-1",
+            "destination_id": "gate_15",
+            "destination_name": "Cổng 15",
+            "session_id": "sess-tracking-99",
+            "goal_attempt_id": "goal_2",
+            "nav2_uuid": "uuid-2",
+            "status": "NAVIGATING",
+        },
+        "last_terminal_mission": None,
+    })))
+    assert ad.get_status()["navigation_state"] == "NAVIGATING"
+    # Phân biệt session_id của Tracking với owner_id của web
+    assert ad.get_owner_id() == "pax_A"
+    assert ad.get_status()["escort"]["active_mission"]["session_id"] == "sess-tracking-99"
+
+    # Hai user khác nhau: User B không thể hủy hay gửi đè chuyến của User A
+    res_b_nav = ad.start_navigation("gate_15", owner_id="pax_B")
+    assert res_b_nav["success"] is False
+    res_b_cancel = ad.cancel_navigation(owner_id="pax_B", is_admin=False)
+    assert res_b_cancel["success"] is False
+
+    # Terminal cũ đến muộn (mis_1) KHÔNG được ghi đè chuyến mới (mis_2)
+    ad._on_escort_voice_feedback(DummyStringMsg(json.dumps({
+        "event": "SUCCEEDED",
+        "status": "SUCCEEDED",
+        "mission_id": "mis_1",
+        "client_request_id": "req-old",
+    })))
+    assert ad.get_status()["navigation_state"] == "NAVIGATING"
+    assert ad.get_status()["escort"]["active_mission"]["mission_id"] == "mis_2"
+
+    # Dữ liệu Tracking hết hạn -> stale = True, obs_fresh = False, locked = False
+    ad._escort_last_tracking_mono = time.monotonic() - 5.0
+    st_stale = ad.get_status()
+    assert st_stale["escort"]["tracking"]["stale"] is True
+    assert st_stale["escort"]["tracking"]["obs_fresh"] is False
+    assert st_stale["escort"]["tracking"]["locked"] is False
+
+    # Mất nguồn ws (ui_status & nav_state quá hạn) -> ws_connected = False, catalog_stale = True, giữ catalog cũ & chặn khởi hành
+    ad._escort_last_ui_status_mono = time.monotonic() - 10.0
+    ad._escort_last_nav_state_mono = time.monotonic() - 10.0
+    st_disc = ad.get_status()
+    assert st_disc["is_connected"] is False
+    assert st_disc["escort"]["ws_connected"] is False
+    assert st_disc["escort"]["catalog_stale"] is True
+    assert len(ad.get_destinations()) == 1
+    res_blocked = ad.start_navigation("gate_15", owner_id="pax_A")
+    assert res_blocked["success"] is False
+
+    # Reconnect: nhận lại catalog & ui_status từ ws
+    ad._on_escort_places_catalog(DummyStringMsg(json.dumps({
+        "places": [
+            {"id": "gate_15", "name": "Cổng 15", "x": 1.0, "y": 2.0, "yaw": 0.0, "enabled": True},
+            {"id": "gate_16", "name": "Cổng 16", "x": 3.0, "y": 4.0, "yaw": 0.0, "enabled": True},
+        ],
+        "categories": [],
+    })))
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+        "mission_state": "IDLE",
+        "active_mission": None,
+        "last_terminal_mission": {
+            "mission_id": "mis_2",
+            "destination_id": "gate_15",
+            "destination_name": "Cổng 15",
+            "status": "CANCELED",
+            "reason": "ESCORT_SAFETY_ABORT",
+        },
+    })))
+    st_reconn = ad.get_status()
+    assert st_reconn["is_connected"] is True
+    assert st_reconn["escort"]["ws_connected"] is True
+    assert st_reconn["escort"]["catalog_stale"] is False
+    assert st_reconn["navigation_state"] == "CANCELED"
+    assert len(ad.get_destinations()) == 2
+
+
+def test_escort_fastapi_endpoints_permissions_and_blocks(monkeypatch):
+    monkeypatch.setenv("ROBOT_PROFILE", "escort")
+    ad = _create_isolated_escort_adapter()
+    ad._on_escort_places_catalog(DummyStringMsg(json.dumps({
+        "places": [{"id": "gate_15", "name": "Cổng 15", "x": 1.0, "y": 2.0, "yaw": 0.0, "enabled": True}],
+        "categories": [],
+    })))
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+        "mission_state": "IDLE",
+        "supported_actions": ["navigate_id", "text_nlu", "cancel", "replace_id"],
+        "active_mission": None,
+    })))
+
+    app.dependency_overrides[get_robot_adapter] = lambda: ad
+    try:
+        client = TestClient(app)
+        login_res = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+        assert login_res.status_code == 200
+        admin_token = login_res.json()["access_token"]
+
+        sess_res = client.post("/api/auth/session")
+        assert sess_res.status_code == 200
+        pax_token = sess_res.json()["session_token"]
+        admin_hdr = {"Authorization": f"Bearer {admin_token}"}
+        pax_hdr = {"Authorization": f"Bearer {pax_token}"}
+
+        # Admin bị chặn các đường điều khiển độc lập ở API
+        assert client.post("/api/robot/control/manual", json={"enable": True}, headers=admin_hdr).status_code == 403
+        assert client.post("/api/robot/control/velocity", json={"linear_x": 0.1, "angular_z": 0.0}, headers=admin_hdr).status_code == 403
+        assert client.post("/api/robot/destinations", json={"id": "x", "name": "X", "pose": {}}, headers=admin_hdr).status_code == 403
+        assert client.delete("/api/robot/destinations/gate_15", headers=admin_hdr).status_code == 403
+        assert client.post("/api/robot/pause", headers=admin_hdr).status_code == 400
+        assert client.post("/api/robot/resume", headers=admin_hdr).status_code == 400
+
+        # Hành khách gửi text_nlu và navigate_id
+        r_nlu = client.post("/api/robot/voice/text", json={"text": "Đưa tôi ra cổng 15"}, headers=pax_hdr)
+        assert r_nlu.status_code == 200
+        assert r_nlu.json()["accepted"] is True
+
+        r_nav = client.post("/api/robot/navigate", json={"destination_id": "gate_15"}, headers=pax_hdr)
+        assert r_nav.status_code == 200
+        assert r_nav.json()["accepted"] is True
+    finally:
+        app.dependency_overrides.pop(get_robot_adapter, None)
