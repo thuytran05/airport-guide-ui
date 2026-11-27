@@ -467,6 +467,49 @@ class RosRobotAdapter(BaseRobotAdapter):
         self._escort_req_seq: int = 0
         self._escort_last_seen_terminal_id: str = ""
         self._pub_escort_ui_request = None
+        self._escort_owners_file: Optional[pathlib.Path] = (
+            self._destinations_file.parent / "escort_owners.json"
+            if hasattr(self, "_destinations_file") and self._destinations_file
+            else None
+        )
+        self._load_escort_owners_locked()
+
+    def _load_escort_owners_locked(self) -> None:
+        if not getattr(self, "_escort_owners_file", None):
+            return
+        try:
+            if not self._escort_owners_file.is_file():
+                return
+            data = json.loads(self._escort_owners_file.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            saved_at = float(data.get("updated_at", 0.0) or 0.0)
+            if saved_at > 0 and (time.time() - saved_at) > 86400:
+                return
+            for k, v in (data.get("req_owners") or {}).items():
+                if k and v:
+                    self._escort_req_owners[str(k)] = str(v)
+            for k, v in (data.get("mission_owners") or {}).items():
+                if k and v:
+                    self._escort_mission_owners[str(k)] = str(v)
+        except Exception as e:
+            logger.warning(f"Không thể nạp escort_owners.json: {e}")
+
+    def _save_escort_owners_locked(self) -> None:
+        if not getattr(self, "_escort_owners_file", None):
+            return
+        try:
+            self._escort_owners_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._escort_owners_file.with_name(f"{self._escort_owners_file.name}.tmp")
+            payload = {
+                "updated_at": time.time(),
+                "req_owners": dict(list(self._escort_req_owners.items())[-200:]),
+                "mission_owners": dict(list(self._escort_mission_owners.items())[-100:]),
+            }
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._escort_owners_file)
+        except Exception as e:
+            logger.debug(f"Bỏ qua lưu escort_owners.json: {e}")
 
     def _setup_escort_subscribers_and_publishers(self):
         if not HAS_RCLPY or not getattr(self, "_node", None):
@@ -555,10 +598,11 @@ class RosRobotAdapter(BaseRobotAdapter):
             return self._escort_mission_owners[mid]
         if cid and cid in self._escort_req_owners:
             owner = self._escort_req_owners[cid]
-            if mid:
+            if mid and mid not in self._escort_mission_owners:
                 self._escort_mission_owners[mid] = owner
                 while len(self._escort_mission_owners) > 100:
                     self._escort_mission_owners.popitem(last=False)
+                self._save_escort_owners_locked()
             return owner
         return ""
 
@@ -780,6 +824,29 @@ class RosRobotAdapter(BaseRobotAdapter):
         self._escort_req_seq += 1
         return f"ui-req-{int(time.time() * 1000)}-{self._escort_req_seq}"
 
+    def _check_escort_trip_permission_locked(self, owner_id: str, is_admin: bool) -> Tuple[bool, str]:
+        """
+        Quy tắc quyền nhất quán cho mọi lệnh tác động chuyến đi trong chế độ Escort:
+        - Nếu gateway chưa nhận snapshot /voice/ui_status -> báo đang đồng bộ.
+        - Nếu đang có chuyến hoạt động:
+          + Admin (role ADMIN từ server) -> được phép.
+          + Chủ chuyến đã xác minh (owner_id khớp) -> được phép.
+          + Chủ chuyến chưa xác minh (sau restart mất mapping) hoặc Passenger khác -> từ chối.
+        """
+        if getattr(self, "_escort_last_ui_status_mono", 0.0) <= 0.0:
+            return False, "Hệ thống đang đồng bộ trạng thái chuyến đi từ ROS, vui lòng thử lại sau giây lát."
+
+        if self._escort_active_mission is not None or self._escort_mission_state != "IDLE":
+            if is_admin:
+                return True, ""
+            active_owner = self._resolve_escort_owner_locked(self._escort_active_mission)
+            if not active_owner:
+                return False, "Chưa xác minh được chủ chuyến đi hiện tại. Chỉ Quản trị viên mới có quyền can thiệp."
+            if not owner_id or owner_id != active_owner:
+                return False, "Robot đang thực hiện chuyến đi của hành khách khác. Bạn không có quyền thao tác."
+
+        return True, ""
+
     def _publish_escort_ui_request_locked(self, payload: Dict[str, Any], owner_id: str) -> Tuple[bool, str]:
         if not self._pub_escort_ui_request:
             return False, "Cổng gửi lệnh /voice/ui_request chưa được khởi tạo."
@@ -787,10 +854,11 @@ class RosRobotAdapter(BaseRobotAdapter):
             return False, "Mất kết nối tới hệ thống điều phối ws. Không thể gửi yêu cầu."
 
         cid = str(payload.get("client_request_id") or "")
-        if cid and owner_id:
+        if cid and owner_id and cid not in self._escort_req_owners:
             self._escort_req_owners[cid] = owner_id
             while len(self._escort_req_owners) > 200:
                 self._escort_req_owners.popitem(last=False)
+            self._save_escort_owners_locked()
 
         try:
             msg = String()
@@ -805,7 +873,8 @@ class RosRobotAdapter(BaseRobotAdapter):
         self,
         text: str,
         owner_id: str,
-        client_request_id: Optional[str] = None
+        client_request_id: Optional[str] = None,
+        is_admin: bool = False
     ) -> Dict[str, Any]:
         """Gửi nguyên câu tiếng Việt tới NLU thật của ws qua /voice/ui_request (type=text_nlu)."""
         clean_text = (text or "").strip()
@@ -816,16 +885,14 @@ class RosRobotAdapter(BaseRobotAdapter):
             return {"success": False, "message": "Chức năng gửi câu tiếng Việt tới NLU ws chỉ khả dụng trong chế độ Escort."}
 
         with self._lock:
+            allowed, reason = self._check_escort_trip_permission_locked(owner_id, is_admin)
+            if not allowed:
+                return {"success": False, "message": reason}
+
             now_mono = time.monotonic()
             ws_alive, _ = self._evaluate_escort_liveness_locked(now_mono)
             if not ws_alive:
                 return {"success": False, "message": "Mất kết nối tới hệ thống điều phối ws. Vui lòng thử lại khi kết nối phục hồi."}
-
-            # Chặn hành khách khác gửi đè nếu đang có chuyến của người khác
-            if self._escort_active_mission:
-                active_owner = self._resolve_escort_owner_locked(self._escort_active_mission)
-                if active_owner and owner_id and owner_id != active_owner and not str(owner_id).startswith("admin"):
-                    return {"success": False, "message": "Robot đang thực hiện chuyến đi của hành khách khác."}
 
             cid = self._next_escort_request_id_locked(client_request_id)
             payload = {
@@ -1724,22 +1791,22 @@ class RosRobotAdapter(BaseRobotAdapter):
         destination_id: str,
         owner_id: str,
         client_request_id: Optional[str] = None,
-        allow_replace: bool = False
+        allow_replace: bool = False,
+        is_admin: bool = False
     ) -> Dict[str, Any]:
         with self._lock:
             # 0a. Chế độ Escort: chỉ chuyển tiếp ID điểm đến qua /voice/ui_request, không tự gọi Nav2
             if getattr(self, "_escort_mode", False):
+                allowed, reason = self._check_escort_trip_permission_locked(owner_id, is_admin)
+                if not allowed:
+                    return {"success": False, "message": reason}
+
                 now_mono = time.monotonic()
                 ws_alive, _ = self._evaluate_escort_liveness_locked(now_mono)
                 if not ws_alive:
                     return {"success": False, "message": "Mất kết nối tới hệ thống điều phối ws. Không thể gửi yêu cầu."}
                 if self._escort_catalog_stale:
                     return {"success": False, "message": "Danh mục điểm đến từ ws đang cũ hoặc mất nguồn. Không thể khởi hành."}
-
-                if self._escort_active_mission:
-                    active_owner = self._resolve_escort_owner_locked(self._escort_active_mission)
-                    if active_owner and owner_id and owner_id != active_owner and not str(owner_id).startswith("admin"):
-                        return {"success": False, "message": "Robot đang thực hiện chuyến đi của hành khách khác."}
 
                 valid_dest = next(
                     (d for d in self._destinations if d.get("id") == destination_id and d.get("enabled", True)),
@@ -2271,16 +2338,13 @@ class RosRobotAdapter(BaseRobotAdapter):
     ) -> Dict[str, Any]:
         with self._lock:
             if getattr(self, "_escort_mode", False):
+                allowed, reason = self._check_escort_trip_permission_locked(owner_id, is_admin)
+                if not allowed:
+                    return {"success": False, "message": reason}
+
                 ws_alive, _ = self._evaluate_escort_liveness_locked(time.monotonic())
                 if not ws_alive:
                     return {"success": False, "message": "Mất kết nối tới hệ thống điều phối ws."}
-
-                active_owner = self._resolve_escort_owner_locked(self._escort_active_mission) if self._escort_active_mission else self._owner_id
-                if not is_admin and active_owner and owner_id != active_owner:
-                    return {
-                        "success": False,
-                        "message": "Bạn không có quyền hủy chuyến dẫn đường của người dùng khác."
-                    }
 
                 cid = self._next_escort_request_id_locked(client_request_id)
                 payload = {

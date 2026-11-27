@@ -208,6 +208,7 @@ async def start_navigation(
             owner_id=current_user.id,
             client_request_id=req.client_request_id,
             allow_replace=req.allow_replace,
+            is_admin=(current_user.role == UserRole.ADMIN),
         )
     else:
         res = adapter.start_navigation(destination_id=req.destination_id, owner_id=current_user.id)
@@ -275,6 +276,7 @@ async def send_voice_text(
         text=req.text,
         owner_id=current_user.id,
         client_request_id=req.client_request_id,
+        is_admin=(current_user.role == UserRole.ADMIN),
     )
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("message"))
@@ -358,7 +360,14 @@ async def confirm_voice_proposal(
     adapter.clear_voice_proposal()
 
     # Điều hướng tới điểm đến thông qua luồng Start Navigation chuẩn
-    res = adapter.start_navigation(destination_id=target_dest_id, owner_id=user_id)
+    if getattr(adapter, "_escort_mode", False):
+        res = adapter.start_navigation(
+            destination_id=target_dest_id,
+            owner_id=user_id,
+            is_admin=(current_user.role == UserRole.ADMIN),
+        )
+    else:
+        res = adapter.start_navigation(destination_id=target_dest_id, owner_id=user_id)
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("message"))
     return res

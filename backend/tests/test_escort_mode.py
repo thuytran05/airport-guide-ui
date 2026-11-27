@@ -356,3 +356,92 @@ def test_escort_fastapi_endpoints_permissions_and_blocks(monkeypatch):
         assert r_nav.json()["accepted"] is True
     finally:
         app.dependency_overrides.pop(get_robot_adapter, None)
+
+
+def test_escort_restart_ownership_and_nlu_permissions(monkeypatch, tmp_path):
+    monkeypatch.setenv("ROBOT_PROFILE", "escort")
+    ad = _create_isolated_escort_adapter()
+    ad._escort_owners_file = tmp_path / "escort_owners.json"
+    ad._on_escort_places_catalog(DummyStringMsg(json.dumps({
+        "places": [{"id": "gate_15", "name": "Cổng 15", "x": 1.0, "y": 2.0, "yaw": 0.0, "enabled": True}],
+        "categories": [],
+    })))
+
+    # 1. Gateway vừa khởi động, chưa nhận /voice/ui_status -> báo đang đồng bộ, không publish ROS
+    res_sync = ad.cancel_navigation(owner_id="pax_A", is_admin=False)
+    assert res_sync["success"] is False
+    assert "đang đồng bộ" in res_sync["message"].lower()
+    assert len(ad._pub_escort_ui_request.published) == 0
+
+    # Nhận /voice/ui_status có chuyến đang chạy nhưng CHƯA XÁC MINH ĐƯỢC CHỦ (mất mapping)
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+        "mission_state": "NAVIGATING",
+        "active_mission": {
+            "mission_id": "mis_unknown_owner",
+            "client_request_id": "req-lost-1",
+            "destination_id": "gate_15",
+            "destination_name": "Cổng 15",
+            "status": "NAVIGATING",
+        },
+    })))
+
+    # Passenger (kể cả ID bắt đầu bằng "admin_fake" nhưng is_admin=False) bị từ chối & không publish ROS
+    res_fake_admin = ad.cancel_navigation(owner_id="admin_fake", is_admin=False)
+    assert res_fake_admin["success"] is False
+    assert "Chưa xác minh được chủ chuyến" in res_fake_admin["message"]
+    res_nlu_unknown = ad.send_voice_text_nlu("hủy chuyến đi", owner_id="pax_B", is_admin=False)
+    assert res_nlu_unknown["success"] is False
+    assert len(ad._pub_escort_ui_request.published) == 0
+
+    # Admin thật (is_admin=True từ role server) vẫn hủy được
+    res_adm = ad.cancel_navigation(owner_id="admin", is_admin=True)
+    assert res_adm["success"] is True
+    assert len(ad._pub_escort_ui_request.published) == 1
+
+    # 2. Chống ghi đè chủ chuyến khi trùng client_request_id giữa 2 tài khoản
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({"mission_state": "IDLE", "active_mission": None})))
+    ad._pub_escort_ui_request.published.clear()
+    assert ad.start_navigation("gate_15", owner_id="pax_A", client_request_id="shared-cid")["success"] is True
+    # Tài khoản khác gửi cùng client_request_id không được ghi đè pax_A
+    ad._publish_escort_ui_request_locked({"client_request_id": "shared-cid", "type": "navigate_id"}, owner_id="pax_B")
+    assert ad._escort_req_owners["shared-cid"] == "pax_A"
+
+    # 3. Lưu và khôi phục chủ chuyến qua file escort_owners.json sau restart
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+        "mission_state": "NAVIGATING",
+        "active_mission": {
+            "mission_id": "mis_A_1",
+            "client_request_id": "shared-cid",
+            "destination_id": "gate_15",
+            "destination_name": "Cổng 15",
+            "status": "NAVIGATING",
+        },
+    })))
+    assert ad.get_owner_id() == "pax_A"
+
+    # Mô phỏng restart: tạo adapter mới nạp từ cùng file escort_owners.json
+    ad2 = _create_isolated_escort_adapter()
+    ad2._escort_owners_file = tmp_path / "escort_owners.json"
+    ad2._load_escort_owners_locked()
+    ad2._on_escort_ui_status(DummyStringMsg(json.dumps({
+        "mission_state": "NAVIGATING",
+        "active_mission": {
+            "mission_id": "mis_A_1",
+            "client_request_id": "shared-cid",
+            "destination_id": "gate_15",
+            "destination_name": "Cổng 15",
+            "status": "NAVIGATING",
+        },
+    })))
+    assert ad2.get_owner_id() == "pax_A"
+
+    # Passenger B bị chặn cả nút hủy lẫn text_nlu "hủy chuyến đi", 0 ROS message được publish
+    assert ad2.cancel_navigation(owner_id="pax_B", is_admin=False)["success"] is False
+    assert ad2.send_voice_text_nlu("hủy chuyến đi", owner_id="pax_B", is_admin=False)["success"] is False
+    assert len(ad2._pub_escort_ui_request.published) == 0
+
+    # Chủ chuyến A và Admin hợp lệ được phép gửi lệnh
+    assert ad2.send_voice_text_nlu("hủy chuyến đi", owner_id="pax_A", is_admin=False)["success"] is True
+    assert ad2.cancel_navigation(owner_id="admin", is_admin=True)["success"] is True
+    assert len(ad2._pub_escort_ui_request.published) == 2
+
