@@ -2523,7 +2523,7 @@ class RosRobotAdapter(BaseRobotAdapter):
             if getattr(self, "_escort_mode", False):
                 return {
                     "success": False,
-                    "message": "Microphone phần cứng chưa được bật trong chế độ Escort. Vui lòng nhập câu tiếng Việt."
+                    "message": "Micro robot chưa sẵn sàng."
                 }
             if getattr(self, "_voice_start_in_progress", False):
                 return {

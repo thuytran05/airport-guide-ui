@@ -147,7 +147,7 @@ export default function PassengerHome() {
       return { text: 'Đang chờ khách di chuyển theo robot...', tone: 'waiting' };
     }
     if (t.locked && t.state === 'LOCKED_WAIT_DESTINATION') {
-      return { text: 'Đã khóa khách — Hãy chọn điểm đến bên dưới hoặc nhập câu tiếng Việt', tone: 'locked' };
+      return { text: 'Đã khóa khách — Hãy chọn điểm đến bên dưới', tone: 'locked' };
     }
     if (t.locked) {
       return { text: `Đang theo dõi hành khách (${t.state})`, tone: 'locked' };

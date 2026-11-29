@@ -19,7 +19,6 @@ interface RobotContextType {
   refreshDestinations: () => Promise<void>;
   refreshEvents: () => Promise<void>;
   startNavigation: (destinationId: string, options?: { clientRequestId?: string; allowReplace?: boolean }) => Promise<{ success: boolean; message?: string; client_request_id?: string }>;
-  sendVoiceText: (text: string, clientRequestId?: string) => Promise<{ success: boolean; message?: string; client_request_id?: string }>;
   cancelNavigation: () => Promise<{ success: boolean; message?: string }>;
   pauseNavigation: () => Promise<{ success: boolean; message?: string }>;
   resumeNavigation: () => Promise<{ success: boolean; message?: string }>;
@@ -355,22 +354,6 @@ export function RobotProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const sendVoiceText = async (text: string, clientRequestId?: string) => {
-    try {
-      if (!token) {
-        await apiClient.ensurePassengerToken();
-      }
-      const cid = clientRequestId || nextClientRequestId();
-      const res = await apiClient.post<{ success: boolean; message?: string; client_request_id?: string }>('/api/robot/voice/text', {
-        text,
-        client_request_id: cid,
-      });
-      return res;
-    } catch (err: any) {
-      return { success: false, message: err.message };
-    }
-  };
-
   const cancelNavigation = async () => {
     try {
       const res = await apiClient.post<{ success: boolean; message?: string }>('/api/robot/cancel');
@@ -500,7 +483,6 @@ export function RobotProvider({ children }: { children: ReactNode }) {
         refreshDestinations,
         refreshEvents,
         startNavigation,
-        sendVoiceText,
         cancelNavigation,
         pauseNavigation,
         resumeNavigation,
