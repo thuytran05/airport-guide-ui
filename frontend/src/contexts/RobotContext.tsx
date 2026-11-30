@@ -26,7 +26,15 @@ interface RobotContextType {
   confirmVoiceProposal: (proposalId: string, destinationId?: string) => Promise<{ success: boolean; message?: string }>;
   dismissVoiceProposal: () => Promise<{ success: boolean; message?: string }>;
   setManualControl: (enable: boolean) => Promise<{ success: boolean; message?: string }>;
-  sendManualVelocity: (linear_x: number, angular_z: number, seq?: number, hold_id?: string, signal?: AbortSignal) => Promise<{ ok: boolean; message?: string }>;
+  sendManualVelocity: (
+    linear_x: number,
+    angular_z: number,
+    seq?: number,
+    hold_id?: string,
+    signal?: AbortSignal,
+    action?: 'press' | 'hold' | 'release',
+    direction?: string
+  ) => Promise<{ ok: boolean; message?: string }>;
   upsertDestination: (dest: Destination & { expected_revision?: number; operation?: 'create' | 'update'; client_request_id?: string }) => Promise<{ success: boolean; message?: string; status?: number }>;
   setDestinationEnabled: (id: string, enabled: boolean, options?: { expected_revision?: number; map_id?: string }) => Promise<{ success: boolean; message?: string; status?: number }>;
   deleteDestination: (id: string, options?: { expected_revision?: number; map_id?: string }) => Promise<{ success: boolean; message?: string; status?: number }>;
@@ -455,7 +463,9 @@ export function RobotProvider({ children }: { children: ReactNode }) {
     angular_z: number,
     seq?: number,
     hold_id?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    action?: 'press' | 'hold' | 'release',
+    direction?: string
   ): Promise<{ ok: boolean; message?: string }> => {
     try {
       await apiClient.post('/api/robot/control/velocity', {
@@ -463,6 +473,8 @@ export function RobotProvider({ children }: { children: ReactNode }) {
         angular_z,
         seq: seq ?? 0,
         hold_id: hold_id || undefined,
+        action: action || undefined,
+        direction: direction || undefined,
       }, { signal });
       return { ok: true };
     } catch (err: any) {

@@ -83,6 +83,23 @@ export interface EscortFeedback {
   received_at?: number;
 }
 
+export interface ManualDriveDirection {
+  linear_x: number;
+  angular_z: number;
+  label?: string;
+}
+
+export interface ManualDriveInfo {
+  supported: boolean;
+  available: boolean;
+  lock_reason?: string;
+  active: boolean;
+  active_admin_id?: string | null;
+  active_press_id?: string | null;
+  hold_timeout_sec?: number;
+  directions?: Record<string, ManualDriveDirection>;
+}
+
 export interface EscortStatus {
   enabled: boolean;
   ws_connected: boolean;
@@ -92,6 +109,7 @@ export interface EscortStatus {
   map_id?: string | null;
   revision?: number | null;
   admin_write_enabled?: boolean;
+  manual_drive?: ManualDriveInfo | null;
   categories: EscortCategory[];
   supported_actions: string[];
   mission_state: string;

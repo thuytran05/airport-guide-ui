@@ -460,6 +460,28 @@ profiles:
           durability: "volatile"
           depth: 10
         description: "Kết quả xử lý yêu cầu quản trị điểm đến từ ws"
+      escort_manual_drive:
+        name: "/voice/manual_drive"
+        type: "std_msgs/msg/String"
+        direction: "publish"
+        enabled: true
+        required: false
+        qos:
+          reliability: "reliable"
+          durability: "volatile"
+          depth: 10
+        description: "Lệnh điều khiển tay press/hold/release gửi từ Admin Web Gateway sang ws"
+      escort_manual_drive_result:
+        name: "/voice/manual_drive_result"
+        type: "std_msgs/msg/String"
+        direction: "subscribe"
+        enabled: true
+        required: false
+        qos:
+          reliability: "reliable"
+          durability: "volatile"
+          depth: 10
+        description: "Kết quả xử lý lệnh điều khiển tay từ ws"
     services:
       voice_start:
         enabled: false

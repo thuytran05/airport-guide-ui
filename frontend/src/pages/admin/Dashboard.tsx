@@ -200,7 +200,7 @@ export default function AdminDashboard() {
 
   // Vòng lặp gửi vận tốc 10Hz khi giữ nút điều khiển
   const driveTimerRef = useRef<any>(null);
-  const activeVelRef = useRef<{ lin: number; ang: number }>({ lin: 0, ang: 0 });
+  const activeVelRef = useRef<{ lin: number; ang: number; direction: string }>({ lin: 0, ang: 0, direction: 'stop' });
   const activeHoldIdRef = useRef<string | null>(null);
   const holdSeqRef = useRef<number>(0);
   const stopDriveRef = useRef<() => void>(() => {});
@@ -239,6 +239,17 @@ export default function AdminDashboard() {
       (!isNavTripActive && !status.isDataStale && hasConsumer && !isOccupiedByOther))
   );
   const manualLockReason = status.manualLockReason || (!hasConsumer ? 'Đường lệnh ROS (/cmd_vel) chưa có consumer tiếp nhận' : null);
+
+  const manualDrive = escort?.manual_drive || null;
+  const manualDirs = manualDrive?.directions || null;
+  const canForward = canDrive && (!isEscort || Boolean(manualDirs?.forward));
+  const canRotateLeft = canDrive && (!isEscort || Boolean(manualDirs?.rotate_left));
+  const canRotateRight = canDrive && (!isEscort || Boolean(manualDirs?.rotate_right));
+  const canBackward = canDrive && (!isEscort || Boolean(manualDirs?.backward));
+  const isLocalDriving = Boolean(status.controlMode === 'MANUAL' && (status.isManualController || activeHoldIdRef.current));
+  const canStopManual = !isEscort
+    ? (canDrive || isLocalDriving)
+    : (canDrive || isLocalDriving || Boolean(manualDrive?.active && status.isManualController));
 
   const dpadStatusText = useMemo(() => {
     if (dpadRejectMsg) return dpadRejectMsg;
@@ -386,11 +397,11 @@ export default function AdminDashboard() {
 
     const finishedHoldId = activeHoldIdRef.current;
     activeHoldIdRef.current = null;
-    activeVelRef.current = { lin: 0, ang: 0 };
+    activeVelRef.current = { lin: 0, ang: 0, direction: 'stop' };
 
     if (finishedHoldId) {
       holdSeqRef.current += 1;
-      sendManualVelocity(0, 0, holdSeqRef.current, finishedHoldId);
+      sendManualVelocity(0, 0, holdSeqRef.current, finishedHoldId, undefined, 'release', 'stop');
     }
   }, [sendManualVelocity]);
 
@@ -413,7 +424,7 @@ export default function AdminDashboard() {
     }
   }, [canDrive]);
 
-  const startDrive = (lin: number, ang: number) => {
+  const startDrive = (lin: number, ang: number, direction: string) => {
     if (!canDrive) return;
     setDpadRejectMsg(null);
     if (driveTimerRef.current) {
@@ -427,14 +438,14 @@ export default function AdminDashboard() {
     currentAbortControllerRef.current = abortController;
     isVelocityInFlightRef.current = false;
 
-    const holdId = `hold_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const holdId = `p-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     activeHoldIdRef.current = holdId;
     holdSeqRef.current = 1;
-    activeVelRef.current = { lin, ang };
+    activeVelRef.current = { lin, ang, direction };
 
-    // Gửi ngay lập tức tick đầu tiên (Backend tự động chuyển tạm sang MANUAL)
+    // Gửi ngay lập tức action='press' (seq=1)
     isVelocityInFlightRef.current = true;
-    sendManualVelocity(lin, ang, 1, holdId, abortController.signal)
+    sendManualVelocity(lin, ang, 1, holdId, abortController.signal, 'press', direction)
       .then((res) => {
         if (activeHoldIdRef.current !== holdId) return;
         if (!res.ok) {
@@ -448,10 +459,9 @@ export default function AdminDashboard() {
         }
       });
 
-    // Gửi chu kỳ 10Hz (100ms) trong khi còn giữ nút
+    // Gửi chu kỳ 10Hz (100ms) với action='hold' và seq tăng dần
     driveTimerRef.current = setInterval(async () => {
       if (activeHoldIdRef.current !== holdId) return;
-      // Bỏ nhịp tick nếu request trước vẫn đang in-flight (> 100-300ms)
       if (isVelocityInFlightRef.current) {
         return;
       }
@@ -464,9 +474,10 @@ export default function AdminDashboard() {
           activeVelRef.current.ang,
           currentSeq,
           holdId,
-          abortController.signal
+          abortController.signal,
+          'hold',
+          activeVelRef.current.direction
         );
-        // Bỏ qua kết quả nếu holdId đã kết thúc hoặc chuyển sang hold khác
         if (activeHoldIdRef.current !== holdId) return;
         if (!res.ok) {
           if (res.message) setDpadRejectMsg(res.message);
@@ -989,8 +1000,10 @@ export default function AdminDashboard() {
                     type="button"
                     className={styles.dpadBtn}
                     onPointerDown={(e) => {
+                      if (!canForward) return;
                       e.currentTarget.setPointerCapture(e.pointerId);
-                      startDrive(0.25, 0);
+                      const dir = manualDirs?.forward;
+                      startDrive(dir?.linear_x ?? 0.25, dir?.angular_z ?? 0, 'forward');
                     }}
                     onPointerUp={(e) => {
                       try {
@@ -1006,9 +1019,9 @@ export default function AdminDashboard() {
                     }}
                     onLostPointerCapture={() => stopDrive()}
                     onContextMenu={(e) => e.preventDefault()}
-                    disabled={!canDrive}
-                    title={!canDrive ? dpadStatusText : 'Tiến thẳng (0.25 m/s)'}
-                    aria-label="Tiến thẳng"
+                    disabled={!canForward}
+                    title={!canForward ? dpadStatusText : (manualDirs?.forward?.label || 'Tiến thẳng')}
+                    aria-label={manualDirs?.forward?.label || 'Tiến thẳng'}
                   >
                     ▲
                   </button>
@@ -1018,8 +1031,10 @@ export default function AdminDashboard() {
                     type="button"
                     className={styles.dpadBtn}
                     onPointerDown={(e) => {
+                      if (!canRotateLeft) return;
                       e.currentTarget.setPointerCapture(e.pointerId);
-                      startDrive(0, 0.4);
+                      const dir = manualDirs?.rotate_left;
+                      startDrive(dir?.linear_x ?? 0, dir?.angular_z ?? 0.2, 'rotate_left');
                     }}
                     onPointerUp={(e) => {
                       try {
@@ -1035,17 +1050,18 @@ export default function AdminDashboard() {
                     }}
                     onLostPointerCapture={() => stopDrive()}
                     onContextMenu={(e) => e.preventDefault()}
-                    disabled={!canDrive}
-                    title={!canDrive ? dpadStatusText : 'Quay trái (0.4 rad/s)'}
-                    aria-label="Quay trái"
+                    disabled={!canRotateLeft}
+                    title={!canRotateLeft ? dpadStatusText : (manualDirs?.rotate_left?.label || 'Quay trái tại chỗ')}
+                    aria-label={manualDirs?.rotate_left?.label || 'Quay trái tại chỗ'}
                   >
                     ◀
                   </button>
                   <button
                     type="button"
                     className={`${styles.dpadBtn} ${styles.stopBtn}`}
-                    disabled={!canDrive && !isDrivingNow}
+                    disabled={!canStopManual}
                     onClick={() => {
+                      const prevHoldId = activeHoldIdRef.current || manualDrive?.active_press_id || undefined;
                       if (driveTimerRef.current) {
                         clearInterval(driveTimerRef.current);
                         driveTimerRef.current = null;
@@ -1056,13 +1072,14 @@ export default function AdminDashboard() {
                       }
                       isVelocityInFlightRef.current = false;
                       activeHoldIdRef.current = null;
-                      activeVelRef.current = { lin: 0, ang: 0 };
-                      if (canDrive || isDrivingNow) {
-                        sendManualVelocity(0, 0, 0, undefined);
+                      activeVelRef.current = { lin: 0, ang: 0, direction: 'stop' };
+                      if (canStopManual) {
+                        holdSeqRef.current += 1;
+                        sendManualVelocity(0, 0, holdSeqRef.current, prevHoldId, undefined, 'release', 'stop');
                       }
                     }}
-                    title={!canDrive && !isDrivingNow ? dpadStatusText : 'Dừng lệnh lái tay ngay lập tức'}
-                    aria-label="Dừng di chuyển"
+                    title={!canStopManual ? dpadStatusText : (manualDirs?.stop?.label || 'Dừng lệnh lái tay ngay lập tức')}
+                    aria-label={manualDirs?.stop?.label || 'Dừng di chuyển'}
                   >
                     Dừng
                   </button>
@@ -1070,8 +1087,10 @@ export default function AdminDashboard() {
                     type="button"
                     className={styles.dpadBtn}
                     onPointerDown={(e) => {
+                      if (!canRotateRight) return;
                       e.currentTarget.setPointerCapture(e.pointerId);
-                      startDrive(0, -0.4);
+                      const dir = manualDirs?.rotate_right;
+                      startDrive(dir?.linear_x ?? 0, dir?.angular_z ?? -0.2, 'rotate_right');
                     }}
                     onPointerUp={(e) => {
                       try {
@@ -1087,9 +1106,9 @@ export default function AdminDashboard() {
                     }}
                     onLostPointerCapture={() => stopDrive()}
                     onContextMenu={(e) => e.preventDefault()}
-                    disabled={!canDrive}
-                    title={!canDrive ? dpadStatusText : 'Quay phải (-0.4 rad/s)'}
-                    aria-label="Quay phải"
+                    disabled={!canRotateRight}
+                    title={!canRotateRight ? dpadStatusText : (manualDirs?.rotate_right?.label || 'Quay phải tại chỗ')}
+                    aria-label={manualDirs?.rotate_right?.label || 'Quay phải tại chỗ'}
                   >
                     ▶
                   </button>
@@ -1099,8 +1118,10 @@ export default function AdminDashboard() {
                     type="button"
                     className={styles.dpadBtn}
                     onPointerDown={(e) => {
+                      if (!canBackward) return;
                       e.currentTarget.setPointerCapture(e.pointerId);
-                      startDrive(-0.2, 0);
+                      const dir = manualDirs?.backward;
+                      startDrive(dir?.linear_x ?? -0.2, dir?.angular_z ?? 0, 'backward');
                     }}
                     onPointerUp={(e) => {
                       try {
@@ -1116,9 +1137,9 @@ export default function AdminDashboard() {
                     }}
                     onLostPointerCapture={() => stopDrive()}
                     onContextMenu={(e) => e.preventDefault()}
-                    disabled={!canDrive}
-                    title={!canDrive ? dpadStatusText : 'Lùi lại (-0.2 m/s)'}
-                    aria-label="Lùi lại"
+                    disabled={!canBackward}
+                    title={!canBackward ? (isEscort && !manualDirs?.backward ? 'Chế độ Escort chưa hỗ trợ lùi' : dpadStatusText) : (manualDirs?.backward?.label || 'Lùi lại')}
+                    aria-label={manualDirs?.backward?.label || 'Lùi lại'}
                   >
                     ▼
                   </button>

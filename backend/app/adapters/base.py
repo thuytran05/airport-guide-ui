@@ -13,24 +13,35 @@ def compute_manual_control_access(
     current_manual_op = st.get("manual_operator_id")
 
     if is_escort:
-        nav_st = st.get("navigation_state")
-        trk_state = ((escort_info.get("tracking") or {}).get("state") or "") if isinstance(escort_info, dict) else ""
-        supported_actions = (escort_info.get("supported_actions") or []) if isinstance(escort_info, dict) else []
-        escort_manual_supported = any(a in supported_actions for a in ("manual_control", "teleop", "manual_velocity"))
         if not is_admin:
             return False, "Yêu cầu quyền Admin"
         if not st.get("is_connected", False) or not (escort_info and escort_info.get("ws_connected")):
             return False, "Robot chưa kết nối"
+        md = escort_info.get("manual_drive") if isinstance(escort_info, dict) else None
+        if not isinstance(md, dict) or not md.get("supported", False):
+            return False, "Hệ thống ws chưa hỗ trợ điều khiển tay"
+        if md.get("active") and md.get("active_admin_id") and not is_manual_controller:
+            return False, "Admin khác đang lái"
+        nav_st = st.get("navigation_state")
+        trk = escort_info.get("tracking") if isinstance(escort_info, dict) else None
+        trk_locked = bool(isinstance(trk, dict) and (trk.get("locked") or trk.get("state") == "LOCKED_WAIT_DESTINATION"))
         if nav_st == "CANCELING":
             return False, "Đang hủy chuyến"
         if nav_st in ("NAVIGATING", "PAUSING", "PAUSED"):
             return False, "Đang dẫn khách"
-        if nav_st in ("PENDING", "ACCEPTED") or trk_state == "LOCKED_WAIT_DESTINATION":
+        if nav_st in ("PENDING", "ACCEPTED") or trk_locked:
             return False, "Đang chờ khách"
-        if not escort_manual_supported:
-            return False, "Hệ thống ws chưa hỗ trợ điều khiển tay"
-        if current_manual_op and not is_manual_controller:
-            return False, "Admin khác đang lái"
+        if not md.get("available", False):
+            lock_reason = str(md.get("lock_reason") or "LOCKED")
+            if lock_reason == "ESCORT_SESSION_ACTIVE":
+                return False, "Đang chờ khách"
+            if lock_reason.startswith("MISSION_CANCEL"):
+                return False, "Đang hủy chuyến"
+            if lock_reason.startswith("MISSION_"):
+                return False, "Đang dẫn khách"
+            if lock_reason == "ROBOT_STILL_MOVING":
+                return False, "Robot chưa dừng hẳn"
+            return False, f"Lái tay đang bị khóa ({lock_reason})"
         return True, None
 
     if not is_admin:

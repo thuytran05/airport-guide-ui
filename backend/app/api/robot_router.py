@@ -51,6 +51,8 @@ class VelocityCommandRequest(BaseModel):
     angular_z: float = Field(..., ge=-2.0, le=2.0)
     seq: Optional[int] = None
     hold_id: Optional[str] = None
+    action: Optional[str] = None
+    direction: Optional[str] = None
 
 @router.get("/status")
 async def get_robot_status(
@@ -464,22 +466,29 @@ async def send_manual_velocity(
     """
     op_id = current_user.session_id or current_user.id
     if getattr(adapter, "_escort_mode", False):
-        res = adapter.send_manual_velocity(
-            req.linear_x,
-            req.angular_z,
-            operator_id=op_id,
-            seq=getattr(req, "seq", 0) or 0,
-            hold_id=getattr(req, "hold_id", "") or "",
-            is_admin=(current_user.role == UserRole.ADMIN),
+        res = await anyio.to_thread.run_sync(
+            lambda: adapter.send_manual_velocity(
+                req.linear_x,
+                req.angular_z,
+                operator_id=op_id,
+                seq=getattr(req, "seq", 0) or 0,
+                hold_id=getattr(req, "hold_id", "") or "",
+                is_admin=(current_user.role == UserRole.ADMIN),
+                action=getattr(req, "action", None),
+                direction=getattr(req, "direction", None),
+            )
         )
         if not res.get("success"):
             code = str(res.get("code") or "")
             msg = res.get("message") or "Không thể gửi lệnh điều khiển tay."
             if code in ("FORBIDDEN_ADMIN_REQUIRED", "UNSUPPORTED"):
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
-            if code in ("BUSY", "LOCKED_BY_OTHER"):
+            if (
+                code in ("MANUAL_DRIVE_BUSY_OTHER_ADMIN", "ESCORT_SESSION_ACTIVE", "UNRESOLVED_GOALS_PENDING", "REQUIRE_NEW_PRESS_AFTER_UNLOCK", "ROBOT_STILL_MOVING", "BUSY", "LOCKED_BY_OTHER")
+                or code.startswith("MISSION_")
+            ):
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=msg)
-            if code == "WS_DISCONNECTED":
+            if code in ("WS_DISCONNECTED", "TIMEOUT"):
                 raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=msg)
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=msg)
         return {"success": True}

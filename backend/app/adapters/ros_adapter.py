@@ -447,6 +447,11 @@ class RosRobotAdapter(BaseRobotAdapter):
         self._escort_admin_pending: Dict[str, threading.Event] = {}
         self._escort_admin_results: collections.OrderedDict[str, Dict[str, Any]] = collections.OrderedDict()
         self._pub_escort_places_admin_request = None
+        self._escort_manual_drive: Dict[str, Any] = {}
+        self._pub_escort_manual_drive = None
+        self._escort_manual_pending: Dict[str, threading.Event] = {}
+        self._escort_manual_results: collections.OrderedDict[str, Dict[str, Any]] = collections.OrderedDict()
+        self._escort_last_press_id: str = ""
         self._escort_categories: List[Dict[str, Any]] = []
         self._escort_supported_actions: List[str] = ["navigate_id", "text_nlu", "cancel", "replace_id"]
         self._escort_mission_state: str = "IDLE"
@@ -529,6 +534,7 @@ class RosRobotAdapter(BaseRobotAdapter):
             ("escort_tracking_session", self._on_escort_tracking_session, "_sub_escort_tracking"),
             ("escort_voice_feedback", self._on_escort_voice_feedback, "_sub_escort_feedback"),
             ("escort_places_admin_result", self._on_escort_places_admin_result, "_sub_escort_places_admin_result"),
+            ("escort_manual_drive_result", self._on_escort_manual_drive_result, "_sub_escort_manual_drive_result"),
         ]
         for key, cb, attr in sub_specs:
             cfg = self._cfg.get_topic(key)
@@ -549,6 +555,12 @@ class RosRobotAdapter(BaseRobotAdapter):
             qos = _build_qos(admin_req_cfg.qos)
             self._pub_escort_places_admin_request = self._node.create_publisher(String, admin_req_cfg.name, qos)
             logger.info(f"Escort created publisher: {admin_req_cfg.name}")
+
+        manual_drv_cfg = self._cfg.get_topic("escort_manual_drive")
+        if manual_drv_cfg and manual_drv_cfg.enabled:
+            qos = _build_qos(manual_drv_cfg.qos)
+            self._pub_escort_manual_drive = self._node.create_publisher(String, manual_drv_cfg.name, qos)
+            logger.info(f"Escort created publisher: {manual_drv_cfg.name}")
 
     def _on_escort_places_catalog(self, msg: String):
         try:
@@ -636,6 +648,29 @@ class RosRobotAdapter(BaseRobotAdapter):
             while len(self._escort_admin_results) > 100:
                 self._escort_admin_results.popitem(last=False)
             ev = self._escort_admin_pending.get(cid)
+            if ev is not None:
+                ev.set()
+
+    def _on_escort_manual_drive_result(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except Exception as e:
+            logger.warning(f"Lỗi parse /voice/manual_drive_result: {e}")
+            return
+        if not isinstance(data, dict):
+            return
+        cid = str(data.get("client_request_id") or "")
+        if not cid:
+            return
+        with self._lock:
+            if not hasattr(self, "_escort_manual_results"):
+                self._escort_manual_results = collections.OrderedDict()
+            if not hasattr(self, "_escort_manual_pending"):
+                self._escort_manual_pending = {}
+            self._escort_manual_results[cid] = data
+            while len(self._escort_manual_results) > 100:
+                self._escort_manual_results.popitem(last=False)
+            ev = self._escort_manual_pending.get(cid)
             if ev is not None:
                 ev.set()
 
@@ -811,6 +846,16 @@ class RosRobotAdapter(BaseRobotAdapter):
 
             if isinstance(data.get("supported_actions"), list):
                 self._escort_supported_actions = [str(a) for a in data["supported_actions"]]
+
+            if isinstance(data.get("manual_drive"), dict):
+                md = dict(data["manual_drive"])
+                self._escort_manual_drive = md
+                if md.get("active"):
+                    self._manual_operator_id = md.get("active_admin_id")
+                    self._control_mode = "MANUAL"
+                else:
+                    self._manual_operator_id = None
+                    self._control_mode = "AUTO"
 
             m_state = str(data.get("mission_state") or "IDLE").upper()
             self._escort_mission_state = m_state
@@ -1551,6 +1596,7 @@ class RosRobotAdapter(BaseRobotAdapter):
                     "admin_write_enabled": getattr(self, "_escort_admin_write_enabled", False),
                     "categories": list(self._escort_categories),
                     "supported_actions": list(self._escort_supported_actions),
+                    "manual_drive": dict(self._escort_manual_drive) if (ws_alive and getattr(self, "_escort_manual_drive", None)) else None,
                     "mission_state": self._escort_mission_state if ws_alive else "IDLE",
                     "active_mission": dict(self._escort_active_mission) if (ws_alive and self._escort_active_mission) else None,
                     "last_terminal_mission": dict(self._escort_last_terminal_mission) if self._escort_last_terminal_mission else None,
@@ -3083,15 +3129,19 @@ class RosRobotAdapter(BaseRobotAdapter):
         seq: int = 0,
         hold_id: str = "",
         is_admin: bool = False,
+        action: Optional[str] = None,
+        direction: Optional[str] = None,
     ) -> Dict[str, Any]:
-        with self._lock:
-            if getattr(self, "_escort_mode", False):
-                if not is_admin:
-                    return {
-                        "success": False,
-                        "code": "FORBIDDEN_ADMIN_REQUIRED",
-                        "message": "Chỉ tài khoản Admin đã xác thực mới được điều khiển tay.",
-                    }
+        if getattr(self, "_escort_mode", False):
+            if not is_admin:
+                return {
+                    "success": False,
+                    "code": "FORBIDDEN_ADMIN_REQUIRED",
+                    "message": "Chỉ tài khoản Admin đã xác thực mới được điều khiển tay.",
+                }
+            ev: Optional[threading.Event] = None
+            cid = f"drv-{int(time.time() * 1000)}-{seq}-{uuid.uuid4().hex[:5]}"
+            with self._lock:
                 ws_alive, _ = self._evaluate_escort_liveness_locked(time.monotonic())
                 if not ws_alive:
                     return {
@@ -3099,50 +3149,113 @@ class RosRobotAdapter(BaseRobotAdapter):
                         "code": "WS_DISCONNECTED",
                         "message": "Robot chưa kết nối tới hệ thống điều phối ws.",
                     }
-                supported_actions = getattr(self, "_escort_supported_actions", []) or []
-                escort_manual_supported = any(
-                    a in supported_actions for a in ("manual_control", "teleop", "manual_velocity")
-                )
-                pub_manual = getattr(self, "_pub_escort_manual_request", None)
-                if not escort_manual_supported or pub_manual is None:
+                md = getattr(self, "_escort_manual_drive", None) or {}
+                pub_manual = getattr(self, "_pub_escort_manual_drive", None)
+                if not md.get("supported", False) or pub_manual is None:
                     return {
                         "success": False,
                         "code": "UNSUPPORTED",
-                        "message": "Hệ thống ws chưa công bố hợp đồng điều khiển tay; không publish trực tiếp xuống /cmd_vel.",
+                        "message": "Hệ thống ws chưa công bố hợp đồng /voice/manual_drive.",
                     }
-                if self._escort_mission_state != "IDLE" or self._escort_active_mission:
-                    return {
-                        "success": False,
-                        "code": "BUSY",
-                        "message": "Đang dẫn khách; không thể điều khiển tay.",
-                    }
-                if self._manual_operator_id and operator_id and self._manual_operator_id != operator_id:
-                    return {
-                        "success": False,
-                        "code": "LOCKED_BY_OTHER",
-                        "message": "Admin khác đang lái.",
-                    }
+
                 is_stop_cmd = (abs(linear_x) < 1e-4 and abs(angular_z) < 1e-4)
-                if is_stop_cmd:
-                    self._manual_operator_id = None
-                    self._control_mode = "AUTO"
+                act = str(action or "").strip().lower()
+                if act not in ("press", "hold", "release"):
+                    if is_stop_cmd:
+                        act = "release"
+                    elif hold_id and hold_id == getattr(self, "_escort_last_press_id", ""):
+                        act = "hold"
+                    else:
+                        act = "press"
+
+                dir_key = str(direction or "").strip().lower()
+                if not dir_key:
+                    if is_stop_cmd or act == "release":
+                        dir_key = "stop"
+                    elif linear_x > 1e-4 and angular_z > 0.05:
+                        dir_key = "forward_left"
+                    elif linear_x > 1e-4 and angular_z < -0.05:
+                        dir_key = "forward_right"
+                    elif linear_x > 1e-4:
+                        dir_key = "forward"
+                    elif linear_x < -1e-4:
+                        dir_key = "backward"
+                    elif angular_z > 1e-4:
+                        dir_key = "rotate_left"
+                    elif angular_z < -1e-4:
+                        dir_key = "rotate_right"
+                    else:
+                        dir_key = "stop"
+
+                admin_id = str(operator_id or "admin").strip()
+                press_id = str(hold_id or getattr(self, "_escort_last_press_id", "") or f"p-{int(time.time() * 1000)}").strip()
+
+                if act in ("press", "hold"):
+                    dirs = md.get("directions") or {}
+                    if dir_key not in dirs:
+                        return {
+                            "success": False,
+                            "code": "UNSUPPORTED_DIRECTION",
+                            "message": f"Hướng '{dir_key}' chưa được ws hỗ trợ.",
+                        }
+                    if md.get("active") and md.get("active_admin_id") and md.get("active_admin_id") != admin_id:
+                        return {
+                            "success": False,
+                            "code": "MANUAL_DRIVE_BUSY_OTHER_ADMIN",
+                            "message": "Admin khác đang giữ quyền lái tay.",
+                        }
+                    if not md.get("available", False):
+                        reason = str(md.get("lock_reason") or "LOCKED")
+                        return {
+                            "success": False,
+                            "code": reason,
+                            "message": f"Lái tay đang bị khóa ({reason}).",
+                        }
+                    self._escort_last_press_id = press_id
                 else:
-                    self._manual_operator_id = operator_id or "admin"
-                    self._control_mode = "MANUAL"
+                    self._escort_last_press_id = ""
+
+                if not hasattr(self, "_escort_manual_pending"):
+                    self._escort_manual_pending = {}
+                ev = threading.Event()
+                self._escort_manual_pending[cid] = ev
                 payload = {
-                    "client_request_id": f"adm-manual-{int(time.time() * 1000)}-{seq}",
+                    "client_request_id": cid,
                     "gateway_asserted_admin": True,
-                    "operator_id": operator_id,
-                    "linear_x": float(linear_x),
-                    "angular_z": float(angular_z),
+                    "admin_id": admin_id,
+                    "press_id": press_id,
                     "seq": int(seq),
-                    "hold_id": str(hold_id or ""),
+                    "action": act,
+                    "direction": dir_key,
                 }
-                try:
-                    pub_manual.publish(String(data=json.dumps(payload, ensure_ascii=False)))
-                    return {"success": True}
-                except Exception as e:
-                    return {"success": False, "code": "PUBLISH_FAILED", "message": f"Lỗi gửi lệnh lái tới ws: {e}"}
+
+            try:
+                pub_manual.publish(String(data=json.dumps(payload, ensure_ascii=False)))
+            except Exception as e:
+                with self._lock:
+                    self._escort_manual_pending.pop(cid, None)
+                return {"success": False, "code": "PUBLISH_FAILED", "message": f"Lỗi gửi lệnh lái tới ws: {e}"}
+
+            signaled = ev.wait(timeout=1.0)
+            with self._lock:
+                self._escort_manual_pending.pop(cid, None)
+                res = (getattr(self, "_escort_manual_results", {}) or {}).get(cid)
+
+            if not signaled or not isinstance(res, dict):
+                if act == "release":
+                    return {"success": True, "status": "RELEASED_SENT"}
+                return {"success": False, "code": "TIMEOUT", "message": "Hết thời gian chờ phản hồi từ ws."}
+
+            if res.get("ok"):
+                return {"success": True, "status": res.get("status"), "message": res.get("message")}
+
+            return {
+                "success": False,
+                "code": str(res.get("status") or "REJECTED"),
+                "message": str(res.get("message") or "Lệnh lái tay bị từ chối."),
+            }
+
+        with self._lock:
             if not hasattr(self, "_released_hold_ids"):
                 self._released_hold_ids = collections.OrderedDict()
 
