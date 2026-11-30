@@ -243,7 +243,8 @@
 
 .mapWrapper {
   flex: 1;
-  height: 520px;
+  height: clamp(420px, 65vh, 620px);
+  min-height: 400px;
 }
 
 .otherPassengerNotice {

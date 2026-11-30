@@ -445,3 +445,228 @@ def test_escort_restart_ownership_and_nlu_permissions(monkeypatch, tmp_path):
     assert ad2.cancel_navigation(owner_id="admin", is_admin=True)["success"] is True
     assert len(ad2._pub_escort_ui_request.published) == 2
 
+
+def test_escort_disconnect_clears_live_map_pose_and_navigating():
+    from app.adapters.ros_adapter import MapMetadata
+
+    ad = _create_isolated_escort_adapter()
+    assert ad._cfg.use_sim_time is True
+    ad._clock_stalled = False
+    ad._sim_restarted = False
+    ad._pose = {"x": 1.2, "y": -0.5, "theta": 0.3}
+    ad._pose_epoch = 0
+    ad._pose_received_epoch = 0
+    ad._map_meta = MapMetadata(resolution=0.05, width=100, height=100, origin_x=-2.5, origin_y=-2.5, origin_yaw=0.0)
+    ad._map_frame_id = "map"
+    ad._map_stamp = {"sec": 1, "nanosec": 0}
+    ad._map_version = "123-abc"
+    ad._map_png = b"fake-png"
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+        "mission_state": "NAVIGATING",
+        "active_mission": {
+            "mission_id": "mis_live",
+            "client_request_id": "req-live",
+            "destination_id": "checkin",
+            "destination_name": "quầy làm thủ tục",
+            "status": "NAVIGATING",
+        },
+    })))
+
+    st_live = ad.get_status()
+    assert st_live["is_connected"] is True
+    assert st_live["map_version"] == "123-abc"
+    assert st_live["pose"] == {"x": 1.2, "y": -0.5, "theta": 0.3}
+    assert st_live["navigation_state"] == "NAVIGATING"
+    assert ad.get_map_metadata() is not None
+
+    # Khi mất kết nối ws + sim clock stalled -> không trả map, pose, hoặc NAVIGATING cũ như dữ liệu live
+    ad._escort_last_ui_status_mono = time.monotonic() - 10.0
+    ad._escort_last_nav_state_mono = time.monotonic() - 10.0
+    ad._clock_stalled = True
+    st_down = ad.get_status()
+    assert st_down["is_connected"] is False
+    assert st_down["is_data_stale"] is True
+    assert st_down["map_version"] is None
+    assert st_down["pose"] is None
+    assert st_down["navigation_state"] == "IDLE"
+    assert st_down["escort"]["mission_state"] == "IDLE"
+    assert st_down["escort"]["active_mission"] is None
+    assert ad.get_map_metadata() is None
+
+
+def test_escort_places_admin_crud_contract_and_guards(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.adapters.factory import get_robot_adapter
+
+    monkeypatch.setenv("ROBOT_PROFILE", "escort")
+    ad = _create_isolated_escort_adapter()
+    ad._pub_escort_places_admin_request = DummyPublisher()
+
+    # Giả lập ws trả kết quả đồng bộ ngay khi gateway publish lên /voice/places_admin_request
+    orig_publish = ad._pub_escort_places_admin_request.publish
+
+    def auto_reply_publish(msg):
+        orig_publish(msg)
+        req = json.loads(msg.data)
+        cid = req["client_request_id"]
+        op = req["operation"]
+        rev = int(req.get("expected_revision") or 1) + 1
+        ad._on_escort_places_admin_result(DummyStringMsg(json.dumps({
+            "schema_version": "1.0",
+            "client_request_id": cid,
+            "ok": True,
+            "status": "OK",
+            "message": f"Đã {op} điểm {req['destination_id']} (revision={rev}).",
+            "operation": op,
+            "destination_id": req["destination_id"],
+            "map_id": req["map_id"],
+            "revision": rev,
+        })))
+
+    ad._pub_escort_places_admin_request.publish = auto_reply_publish
+
+    ad._on_escort_places_catalog(DummyStringMsg(json.dumps({
+        "map_id": "turtlebot3_world",
+        "revision": 1,
+        "read_only": False,
+        "admin_write_enabled": True,
+        "places": [
+            {"id": "checkin", "name": "quầy làm thủ tục", "x": -1.0, "y": -1.8, "yaw": -1.57, "enabled": True},
+        ],
+        "categories": [],
+    })))
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({"mission_state": "IDLE"})))
+
+    app.dependency_overrides[get_robot_adapter] = lambda: ad
+    try:
+        client = TestClient(app)
+        admin_token = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).json()["access_token"]
+        pax_token = client.post("/api/auth/session").json()["session_token"]
+        admin_hdr = {"Authorization": f"Bearer {admin_token}"}
+        pax_hdr = {"Authorization": f"Bearer {pax_token}"}
+
+        pose_payload = {
+            "position": {"x": 1.2, "y": 0.4, "z": 0.0},
+            "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+        }
+
+        # 1. Passenger bị chặn 403 trên tất cả endpoint ghi
+        assert client.post(
+            "/api/robot/destinations",
+            json={"id": "tmp_gate", "name": "Cổng tạm", "map_id": "turtlebot3_world", "pose": pose_payload},
+            headers=pax_hdr,
+        ).status_code == 403
+        assert client.patch(
+            "/api/robot/destinations/checkin/enabled",
+            json={"enabled": False, "expected_revision": 1, "map_id": "turtlebot3_world"},
+            headers=pax_hdr,
+        ).status_code == 403
+        assert client.delete("/api/robot/destinations/checkin?expected_revision=1", headers=pax_hdr).status_code == 403
+        assert len(ad._pub_escort_places_admin_request.published) == 0
+
+        # 2. Admin tạo mới (create)
+        r_create = client.post(
+            "/api/robot/destinations",
+            json={
+                "id": "tmp_gate",
+                "name": "Cổng tạm",
+                "map_id": "turtlebot3_world",
+                "expected_revision": 1,
+                "operation": "create",
+                "pose": pose_payload,
+            },
+            headers=admin_hdr,
+        )
+        assert r_create.status_code == 200
+        assert r_create.json()["success"] is True
+        sent_create = ad._pub_escort_places_admin_request.published[-1]
+        assert sent_create["gateway_asserted_admin"] is True
+        assert sent_create["operation"] == "create"
+        assert sent_create["map_id"] == "turtlebot3_world"
+        assert sent_create["expected_revision"] == 1
+        assert sent_create["destination_id"] == "tmp_gate"
+
+        # 3. Admin cập nhật (update) giữ nguyên destination_id
+        r_upd = client.post(
+            "/api/robot/destinations",
+            json={
+                "id": "checkin",
+                "name": "Quầy thủ tục mới",
+                "map_id": "turtlebot3_world",
+                "expected_revision": 1,
+                "operation": "update",
+                "pose": pose_payload,
+            },
+            headers=admin_hdr,
+        )
+        assert r_upd.status_code == 200
+        sent_upd = ad._pub_escort_places_admin_request.published[-1]
+        assert sent_upd["operation"] == "update"
+        assert sent_upd["destination_id"] == "checkin"
+
+        # 4. Admin vô hiệu hóa (set_enabled) & xóa (delete)
+        r_dis = client.patch(
+            "/api/robot/destinations/checkin/enabled",
+            json={"enabled": False, "expected_revision": 1, "map_id": "turtlebot3_world"},
+            headers=admin_hdr,
+        )
+        assert r_dis.status_code == 200
+        assert ad._pub_escort_places_admin_request.published[-1]["operation"] == "set_enabled"
+
+        r_del = client.delete(
+            "/api/robot/destinations/checkin?expected_revision=1&map_id=turtlebot3_world",
+            headers=admin_hdr,
+        )
+        assert r_del.status_code == 200
+        assert ad._pub_escort_places_admin_request.published[-1]["operation"] == "delete"
+
+        # 5. Sai revision hoặc sai map_id -> 409 Conflict và không publish
+        prev_count = len(ad._pub_escort_places_admin_request.published)
+        r_rev_conflict = client.post(
+            "/api/robot/destinations",
+            json={
+                "id": "tmp_gate",
+                "name": "Cổng tạm",
+                "map_id": "turtlebot3_world",
+                "expected_revision": 99,
+                "pose": pose_payload,
+            },
+            headers=admin_hdr,
+        )
+        assert r_rev_conflict.status_code == 409
+
+        r_map_mismatch = client.post(
+            "/api/robot/destinations",
+            json={
+                "id": "tmp_gate",
+                "name": "Cổng tạm",
+                "map_id": "wrong_map",
+                "expected_revision": 1,
+                "pose": pose_payload,
+            },
+            headers=admin_hdr,
+        )
+        assert r_map_mismatch.status_code == 409
+        assert len(ad._pub_escort_places_admin_request.published) == prev_count
+
+        # 6. Mất kết nối ws -> 503 và không publish
+        ad._escort_last_ui_status_mono = time.monotonic() - 10.0
+        ad._escort_last_nav_state_mono = time.monotonic() - 10.0
+        r_offline = client.post(
+            "/api/robot/destinations",
+            json={
+                "id": "tmp_gate",
+                "name": "Cổng tạm",
+                "map_id": "turtlebot3_world",
+                "expected_revision": 1,
+                "pose": pose_payload,
+            },
+            headers=admin_hdr,
+        )
+        assert r_offline.status_code == 503
+        assert len(ad._pub_escort_places_admin_request.published) == prev_count
+    finally:
+        app.dependency_overrides.pop(get_robot_adapter, None)
+
+

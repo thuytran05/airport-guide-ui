@@ -21,7 +21,9 @@ export default function AdminDashboard() {
     setManualControl,
     sendManualVelocity,
     upsertDestination,
+    setDestinationEnabled,
     deleteDestination,
+    refreshDestinations,
     startNavigation,
     cancelNavigation,
     pauseNavigation,
@@ -55,6 +57,10 @@ export default function AdminDashboard() {
   const [destYaw, setDestYaw] = useState('');
   const [destMsg, setDestMsg] = useState<string | null>(null);
   const [isSavingDest, setIsSavingDest] = useState(false);
+  const [editingDestId, setEditingDestId] = useState<string | null>(null);
+  const [editingSnapshot, setEditingSnapshot] = useState<{ map_id?: string | null; revision?: number | null } | null>(null);
+  const [hasConflictError, setHasConflictError] = useState(false);
+  const [isTogglingDestId, setIsTogglingDestId] = useState<string | null>(null);
 
   // Quản lý xóa điểm đến
   const [destToDelete, setDestToDelete] = useState<Destination | null>(null);
@@ -77,17 +83,45 @@ export default function AdminDashboard() {
     mapData.metadata.resolution > 0
   );
 
+  const canWriteEscortCatalog = Boolean(
+    isEscort &&
+    escort?.ws_connected &&
+    !escort?.catalog_stale &&
+    escort?.admin_write_enabled
+  );
+
+  const isEditingStale = Boolean(
+    isEscort &&
+    editingSnapshot &&
+    ((editingSnapshot.map_id && escort?.map_id && editingSnapshot.map_id !== escort.map_id) ||
+      (editingSnapshot.revision !== null &&
+        editingSnapshot.revision !== undefined &&
+        escort?.revision !== null &&
+        escort?.revision !== undefined &&
+        editingSnapshot.revision !== escort.revision))
+  );
+
   const handleCoordinateSelect = useCallback((coords: { x: number; y: number; yawDeg?: number }) => {
+    if (mapMode !== 'ros' || !hasValidMap) {
+      setDestMsg('⚠️ Chỉ được lấy tọa độ trên bản đồ ROS/Gazebo đã xác thực.');
+      setIsPickingCoord(false);
+      return;
+    }
     setDestX(coords.x.toFixed(2));
     setDestY(coords.y.toFixed(2));
     if (coords.yawDeg !== undefined) {
       setDestYaw(Math.round(coords.yawDeg).toString());
       setDestMsg(`📍 Đã lấy vị trí & hướng: X=${coords.x.toFixed(2)}m, Y=${coords.y.toFixed(2)}m, Yaw=${Math.round(coords.yawDeg)}°`);
     } else {
+      setDestYaw((prev) => (prev.trim() === '' ? '0' : prev));
       setDestMsg(`📍 Đã lấy vị trí từ bản đồ: X=${coords.x.toFixed(2)}m, Y=${coords.y.toFixed(2)}m`);
     }
+    if (isEscort && !editingSnapshot) {
+      setEditingSnapshot({ map_id: escort?.map_id ?? null, revision: escort?.revision ?? null });
+    }
+    setHasConflictError(false);
     setIsPickingCoord(false);
-  }, []);
+  }, [mapMode, hasValidMap, isEscort, editingSnapshot, escort?.map_id, escort?.revision]);
 
   const handleTogglePicking = () => {
     if (!isPickingCoord) {
@@ -420,9 +454,30 @@ export default function AdminDashboard() {
     };
   }, []);
 
+  const handleCancelEdit = () => {
+    setEditingDestId(null);
+    setEditingSnapshot(null);
+    setHasConflictError(false);
+    setIsPickingCoord(false);
+    setDestId('');
+    setDestName('');
+    setDestX('');
+    setDestY('');
+    setDestYaw('');
+    setDestMsg(null);
+  };
+
+  const handleReloadCatalog = async () => {
+    setHasConflictError(false);
+    await refreshDestinations();
+    setEditingSnapshot({ map_id: escort?.map_id ?? null, revision: escort?.revision ?? null });
+    setDestMsg('🔄 Đã tải lại danh mục điểm đến mới nhất từ ws.');
+  };
+
   const handleSaveDestination = async (e: React.FormEvent) => {
     e.preventDefault();
     setDestMsg(null);
+    setHasConflictError(false);
     if (!destId.trim() || !destName.trim()) {
       setDestMsg('Vui lòng nhập ID và Tên điểm đến.');
       return;
@@ -440,14 +495,30 @@ export default function AdminDashboard() {
       return;
     }
 
+    if (isEscort) {
+      if (!escort?.ws_connected || escort?.catalog_stale) {
+        setDestMsg('❌ Mất kết nối tới hệ thống điều phối ws; không thể lưu thay đổi.');
+        return;
+      }
+      if (!escort?.admin_write_enabled) {
+        setDestMsg('❌ Catalog hiện đang ở chế độ chỉ đọc.');
+        return;
+      }
+      if (isEditingStale) {
+        setHasConflictError(true);
+        setDestMsg('⚠️ Dữ liệu bản đồ hoặc revision đã thay đổi trong lúc bạn đang sửa. Vui lòng bấm "Tải lại dữ liệu mới" trước khi lưu.');
+        return;
+      }
+    }
+
     setIsSavingDest(true);
     const yawDeg = destYaw.trim() !== '' ? parseFloat(destYaw) : 0.0;
     const yawRad = (yawDeg * Math.PI) / 180;
 
-    const newDest: Destination = {
+    const newDest: Destination & { expected_revision?: number; operation?: 'create' | 'update' } = {
       id: destId.trim(),
       name: destName.trim(),
-      map_id: 'airport_floor_1',
+      map_id: isEscort ? (escort?.map_id || 'map') : 'airport_floor_1',
       pose: {
         position: { x, y, z: 0.0 },
         orientation: {
@@ -457,18 +528,30 @@ export default function AdminDashboard() {
           w: Math.cos(yawRad / 2),
         },
       },
+      ...(isEscort
+        ? {
+            expected_revision: editingSnapshot?.revision ?? escort?.revision ?? undefined,
+            operation: editingDestId ? 'update' : 'create',
+          }
+        : {}),
     };
 
     const res = await upsertDestination(newDest);
     setIsSavingDest(false);
     if (res.success) {
       setDestMsg(`✅ ${res.message || 'Đã lưu điểm đến thành công.'}`);
+      setEditingDestId(null);
+      setEditingSnapshot(null);
+      setHasConflictError(false);
       setDestId('');
       setDestName('');
       setDestX('');
       setDestY('');
       setDestYaw('');
     } else {
+      if (res.status === 409) {
+        setHasConflictError(true);
+      }
       setDestMsg(`❌ ${res.message || 'Lỗi khi lưu điểm đến.'}`);
     }
   };
@@ -538,14 +621,27 @@ export default function AdminDashboard() {
     setDeleteActionError(null);
     setDeleteSuccessMsg(null);
 
-    const res = await deleteDestination(destToDelete.id);
+    const res = await deleteDestination(
+      destToDelete.id,
+      isEscort
+        ? {
+            expected_revision: escort?.revision ?? undefined,
+            map_id: escort?.map_id ?? undefined,
+          }
+        : undefined
+    );
     setIsDeletingDest(false);
 
     if (res.success) {
-      setDeleteSuccessMsg(`✅ Đã xóa điểm đến '${destToDelete.name}' thành công.`);
+      setDeleteSuccessMsg(`✅ ${res.message || `Đã xóa điểm đến '${destToDelete.name}' thành công.`}`);
       if (destId === destToDelete.id) {
+        setEditingDestId(null);
+        setEditingSnapshot(null);
         setDestId('');
         setDestName('');
+        setDestX('');
+        setDestY('');
+        setDestYaw('');
       }
       if (selectedNavDestId === destToDelete.id) {
         setSelectedNavDestId('');
@@ -557,7 +653,32 @@ export default function AdminDashboard() {
     }
   };
 
+  const handleToggleEnabled = async (d: Destination) => {
+    if (!isEscort) return;
+    setIsTogglingDestId(d.id);
+    setDeleteActionError(null);
+    setDeleteSuccessMsg(null);
+    const nextEnabled = d.enabled === false;
+    const res = await setDestinationEnabled(d.id, nextEnabled, {
+      expected_revision: escort?.revision ?? undefined,
+      map_id: escort?.map_id ?? undefined,
+    });
+    setIsTogglingDestId(null);
+    if (res.success) {
+      setDeleteSuccessMsg(`✅ ${res.message || `Đã ${nextEnabled ? 'bật' : 'vô hiệu hóa'} điểm '${d.name}'.`}`);
+    } else {
+      setDeleteActionError(`❌ ${res.message || 'Không thể thay đổi trạng thái điểm đến.'}`);
+    }
+  };
+
   const handleLoadToForm = (d: Destination) => {
+    setEditingDestId(d.id);
+    setEditingSnapshot(
+      isEscort
+        ? { map_id: escort?.map_id ?? null, revision: escort?.revision ?? null }
+        : null
+    );
+    setHasConflictError(false);
     setDestId(d.id);
     setDestName(d.name);
     setDestX(d.pose.position.x.toFixed(2));
@@ -567,6 +688,7 @@ export default function AdminDashboard() {
     const yawRad = 2 * Math.atan2(qz, qw);
     const yawDeg = Math.round((yawRad * 180) / Math.PI);
     setDestYaw(yawDeg.toString());
+    setDestMsg(`✏️ Đang chỉnh sửa điểm '${d.name}' (${d.id}).`);
   };
 
   return (
@@ -797,12 +919,16 @@ export default function AdminDashboard() {
                 destinations={destinations}
                 selectedDestinationId={selectedNavDestId}
                 path={path}
-                isSelectingCoordinate={!isEscort && isPickingCoord}
+                isSelectingCoordinate={isPickingCoord && hasValidMap && mapMode === 'ros' && (!isEscort || canWriteEscortCatalog)}
                 onCoordinateSelect={handleCoordinateSelect}
                 onPickingGuide={(msg) => setDestMsg(`ℹ️ ${msg}`)}
-                previewPoint={!isEscort ? previewPoint : null}
+                previewPoint={mapMode === 'ros' ? previewPoint : null}
                 onDestinationSelect={(id) => {
                   if (!isNavigating) setSelectedNavDestId(id);
+                  if (!isPickingCoord && (!isEscort || canWriteEscortCatalog)) {
+                    const found = destinations.find((item) => item.id === id);
+                    if (found) handleLoadToForm(found);
+                  }
                 }}
               />
 
@@ -1251,17 +1377,44 @@ export default function AdminDashboard() {
             </div>
           )}
 
-          {/* Form thêm/sửa điểm đến (ẩn trong chế độ Escort vì catalog chỉ đọc từ ws) */}
-          {!isEscort && (
+          {/* Form thêm/sửa điểm đến (hỗ trợ cả sim/real và chế độ Escort khi ws mở admin_write_enabled) */}
+          {(!isEscort || Boolean(escort)) && (
           <div className={styles.card}>
             <div className={styles.cardHeader}>
-              <h2 className={styles.cardTitle}>Thêm / Cập Nhật Điểm Đến</h2>
-              {previewPoint && (
-                <span className={styles.draftBadge}>
-                  📍 Điểm nháp ({previewPoint.x.toFixed(1)}, {previewPoint.y.toFixed(1)})
-                </span>
-              )}
+              <h2 className={styles.cardTitle}>
+                {editingDestId ? `Sửa Điểm Đến: ${editingDestId}` : 'Thêm / Cập Nhật Điểm Đến'}
+              </h2>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+                {isEscort && (
+                  <span className={styles.draftBadge}>
+                    Map: {escort?.map_id || '—'} • Rev: {escort?.revision ?? '—'}
+                  </span>
+                )}
+                {previewPoint && (
+                  <span className={styles.draftBadge}>
+                    📍 Điểm nháp ({previewPoint.x.toFixed(2)}m, {previewPoint.y.toFixed(2)}m, {previewPoint.yawDeg ?? 0}°)
+                  </span>
+                )}
+              </div>
             </div>
+            {isEscort && !escort?.admin_write_enabled && (
+              <div className={styles.feedbackMsg} style={{ marginBottom: '10px' }}>
+                🔒 Catalog hiện đang ở chế độ chỉ đọc (<code>places.json</code>); không thể ghi từ web.
+              </div>
+            )}
+            {isEscort && escort?.admin_write_enabled && (!escort?.ws_connected || escort?.catalog_stale) && (
+              <div className={styles.errorText} style={{ marginBottom: '10px' }}>
+                ⚠️ Mất kết nối tới hệ thống điều phối ws; tạm khóa thao tác lưu điểm đến.
+              </div>
+            )}
+            {(isEditingStale || hasConflictError) && (
+              <div className={styles.errorText} style={{ marginBottom: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                <span>⚠️ Dữ liệu catalog/bản đồ đã thay đổi trong lúc bạn đang sửa.</span>
+                <button type="button" className={styles.toolBtn} onClick={handleReloadCatalog}>
+                  🔄 Tải lại dữ liệu mới
+                </button>
+              </div>
+            )}
             <form onSubmit={handleSaveDestination} className={styles.destForm}>
               <div className={styles.formRow}>
                 <div className={styles.formGroup}>
@@ -1271,6 +1424,7 @@ export default function AdminDashboard() {
                     value={destId}
                     onChange={(e) => setDestId(e.target.value)}
                     placeholder="vd: gate_a3"
+                    readOnly={Boolean(editingDestId)}
                     required
                   />
                 </div>
@@ -1324,29 +1478,40 @@ export default function AdminDashboard() {
                   type="button"
                   className={`${styles.toolBtn} ${isPickingCoord ? styles.activeToolBtn : ''}`}
                   onClick={handleTogglePicking}
-                  disabled={!hasValidMap}
+                  disabled={!hasValidMap || (isEscort && !canWriteEscortCatalog)}
                   title={!hasValidMap ? 'Cần có metadata bản đồ ROS hợp lệ' : undefined}
                 >
                   {isPickingCoord ? '✖ Hủy chọn vị trí & hướng' : '📍 Chọn vị trí & hướng'}
                 </button>
-                <button
-                  type="button"
-                  className={styles.toolBtn}
-                  onClick={handleCopyYaml}
-                  title="Sao chép cấu hình YAML cho config/destinations.yaml"
-                >
-                  📋 Sao chép cấu hình YAML
-                </button>
+                {!isEscort && (
+                  <button
+                    type="button"
+                    className={styles.toolBtn}
+                    onClick={handleCopyYaml}
+                    title="Sao chép cấu hình YAML cho config/destinations.yaml"
+                  >
+                    📋 Sao chép cấu hình YAML
+                  </button>
+                )}
+                {(editingDestId || destId || destName || destX || destY) && (
+                  <button
+                    type="button"
+                    className={styles.toolBtn}
+                    onClick={handleCancelEdit}
+                  >
+                    ✖ Hủy chỉnh sửa
+                  </button>
+                )}
               </div>
               {copySuccessMsg && <div className={styles.copySuccessMsg}>{copySuccessMsg}</div>}
               {destMsg && <div className={styles.feedbackMsg}>{destMsg}</div>}
               <button
                 type="submit"
                 className={styles.submitBtn}
-                disabled={isSavingDest || !hasValidMap}
+                disabled={isSavingDest || !hasValidMap || (isEscort && !canWriteEscortCatalog)}
                 title={!hasValidMap ? 'Cần có metadata bản đồ ROS hợp lệ' : undefined}
               >
-                {isSavingDest ? 'Đang lưu...' : 'Lưu điểm đến'}
+                {isSavingDest ? 'Đang lưu...' : (editingDestId ? 'Lưu cập nhật' : 'Lưu điểm đến')}
               </button>
             </form>
           </div>
@@ -1356,7 +1521,7 @@ export default function AdminDashboard() {
           <div className={styles.card}>
             <div className={styles.cardHeader}>
               <h2 className={styles.cardTitle}>
-                Danh Sách Điểm Đến ({destinations.length}){isEscort ? ' — Chỉ đọc (ws)' : ''}
+                Danh Sách Điểm Đến ({destinations.length}){isEscort && !escort?.admin_write_enabled ? ' — Chỉ đọc (ws)' : ''}
               </h2>
             </div>
             {deleteSuccessMsg && <div className={styles.copySuccessMsg}>{deleteSuccessMsg}</div>}
@@ -1372,28 +1537,42 @@ export default function AdminDashboard() {
                 {destinations.map((d) => (
                   <div key={d.id} className={styles.destManageItem}>
                     <div className={styles.destManageInfo}>
-                      <span className={styles.destManageName}>{d.name}</span>
+                      <span className={styles.destManageName}>
+                        {d.name} {d.enabled === false ? '(Đã tắt)' : ''}
+                      </span>
                       <span className={styles.destManageId}>{d.id}</span>
                       <span className={styles.destManageCoords}>
-                        ({d.pose.position.x.toFixed(1)}m, {d.pose.position.y.toFixed(1)}m)
+                        ({d.pose.position.x.toFixed(2)}m, {d.pose.position.y.toFixed(2)}m)
                       </span>
                     </div>
-                    {!isEscort && (
+                    {(!isEscort || Boolean(escort?.admin_write_enabled)) && (
                     <div className={styles.destManageActions}>
                       <button
                         type="button"
                         className={styles.destEditBtn}
                         onClick={() => handleLoadToForm(d)}
+                        disabled={isEscort && !canWriteEscortCatalog}
                         title="Nạp vào form để xem hoặc sửa"
                       >
                         Sửa
                       </button>
+                      {isEscort && (
+                        <button
+                          type="button"
+                          className={styles.destEditBtn}
+                          onClick={() => handleToggleEnabled(d)}
+                          disabled={!canWriteEscortCatalog || isTogglingDestId === d.id || (isNavigating && status.destinationId === d.id)}
+                          title={d.enabled === false ? 'Bật lại điểm đến này' : 'Vô hiệu hóa điểm đến này'}
+                        >
+                          {d.enabled === false ? 'Bật' : 'Tắt'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className={styles.destDeleteBtn}
                         onClick={() => handleRequestDelete(d)}
                         title={`Xóa điểm đến '${d.name}'`}
-                        disabled={isNavigating && status.destinationId === d.id}
+                        disabled={(isEscort && !canWriteEscortCatalog) || (isNavigating && status.destinationId === d.id)}
                       >
                         Xóa
                       </button>

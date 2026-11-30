@@ -163,12 +163,16 @@ export const MapView: React.FC<MapViewProps> = ({
 
   // Lưu trữ vị trí cuối cùng hợp lệ để hiển thị khi dữ liệu stale hoặc mất kết nối
   const lastKnownPoseRef = useRef<RobotPose | null>(null);
+  const [hoveredDestId, setHoveredDestId] = useState<string | null>(null);
 
   // Kích thước khung nhìn SVG (chuẩn theo metadata ROS, mặc định 384 nếu chưa có)
   const mapWidth = activeMap?.metadata.width || 384;
   const mapHeight = activeMap?.metadata.height || 384;
 
   const isPassengerMode = backgroundMode === 'passenger';
+  const hasValidatedPassengerMapping = Boolean(activeMap);
+  const svgWidth = isPassengerMode && !hasValidatedPassengerMapping ? 384 : mapWidth;
+  const svgHeight = isPassengerMode && !hasValidatedPassengerMapping ? 384 : mapHeight;
 
   // Theo dõi kích thước thực của container để cố định kích thước marker trên màn hình
   useEffect(() => {
@@ -402,15 +406,30 @@ export const MapView: React.FC<MapViewProps> = ({
     return !poseFrameId || poseFrameId === activeMap.frame_id;
   }, [activeMap, poseFrameId]);
 
+  // Xóa pose cũ khi mất kết nối / bản đồ hết hiệu lực để không hiển thị dữ liệu cũ như live
+  const isSourceDisconnected =
+    !activeMap ||
+    !isBackendConnected ||
+    Boolean(status.simClockStalled) ||
+    Boolean(status.escort?.enabled && !status.escort?.ws_connected);
+
+  useEffect(() => {
+    if (isSourceDisconnected) {
+      lastKnownPoseRef.current = null;
+    }
+  }, [isSourceDisconnected]);
+
   // Lưu lại vị trí cuối cùng khi pose hợp lệ và frame khớp
   useEffect(() => {
-    if (isPoseValid && isFrameMatching && currentPose) {
+    if (!isSourceDisconnected && isPoseValid && isFrameMatching && currentPose) {
       lastKnownPoseRef.current = currentPose;
     }
-  }, [isPoseValid, isFrameMatching, currentPose]);
+  }, [isSourceDisconnected, isPoseValid, isFrameMatching, currentPose]);
 
-  // Quyết định pose hiển thị: dùng pose hiện tại nếu hợp lệ, hoặc vị trí cuối cùng nếu có
-  const displayPose = isPoseValid && isFrameMatching ? currentPose : lastKnownPoseRef.current;
+  // Quyết định pose hiển thị: dùng pose hiện tại nếu hợp lệ, hoặc vị trí cuối cùng nếu có (khi nguồn còn sống)
+  const displayPose = isSourceDisconnected
+    ? null
+    : (isPoseValid && isFrameMatching ? currentPose : lastKnownPoseRef.current);
   const isLastKnown = !isPoseValid || !isFrameMatching || !isBackendConnected || status.isDataStale || status.simClockStalled;
 
   // 2. Tính tọa độ pixel cho marker robot (khi có metadata ROS)
@@ -452,18 +471,17 @@ export const MapView: React.FC<MapViewProps> = ({
     });
   }, [activeMap, destinations]);
 
-  // Sắp xếp các điểm đến sao cho điểm được chọn (selectedDestinationId) được vẽ sau cùng trong nhóm điểm đến
-  // Nhờ đó vòng hào quang xanh lá không bị che khuất bởi các điểm xanh lam lân cận,
-  // nhưng vẫn nằm dưới điểm Preview và Marker Robot (vẽ ở các khối SVG tiếp theo).
+  // Sắp xếp các điểm đến sao cho điểm được chọn (selectedDestinationId) và điểm đang hover (hoveredDestId) vẽ sau cùng
+  // Nhờ đó vòng hào quang và nhãn không bị che khuất bởi các điểm lân cận.
   const sortedDestinations = useMemo(() => {
     if (!projectedDestinations || projectedDestinations.length === 0) return [];
-    if (!selectedDestinationId) return projectedDestinations;
-    return [...projectedDestinations].sort((a, b) => {
-      if (a.id === selectedDestinationId) return 1;
-      if (b.id === selectedDestinationId) return -1;
+    const priority = (id: string) => {
+      if (id === hoveredDestId) return 2;
+      if (id === selectedDestinationId) return 1;
       return 0;
-    });
-  }, [projectedDestinations, selectedDestinationId]);
+    };
+    return [...projectedDestinations].sort((a, b) => priority(a.id) - priority(b.id));
+  }, [projectedDestinations, selectedDestinationId, hoveredDestId]);
 
   // 4. Tính polyline cho đường dẫn Nav2 (Path)
   const pathPolylinePoints = useMemo(() => {
@@ -513,16 +531,62 @@ export const MapView: React.FC<MapViewProps> = ({
 
   // 5. Tính hệ số co dãn để giữ marker robot cố định khoảng 16-20px trên màn hình khi zoom
   const baseScale = useMemo(() => {
-    if (containerSize.width > 0 && containerSize.height > 0 && mapWidth > 0 && mapHeight > 0) {
-      return Math.min(containerSize.width / mapWidth, containerSize.height / mapHeight);
+    if (containerSize.width > 0 && containerSize.height > 0 && svgWidth > 0 && svgHeight > 0) {
+      return Math.min(containerSize.width / svgWidth, containerSize.height / svgHeight);
     }
     return 1;
-  }, [containerSize, mapWidth, mapHeight]);
+  }, [containerSize, svgWidth, svgHeight]);
 
   const markerScreenScale = useMemo(() => {
     const effective = baseScale * scale;
     return effective > 0 ? 1 / effective : 1;
   }, [baseScale, scale]);
+
+  // 5b. Chống chồng nhãn điểm đến trên màn hình: ưu tiên điểm đang hover và điểm đang chọn
+  const visibleLabelIds = useMemo(() => {
+    const visible = new Set<string>();
+    if (sortedDestinations.length === 0) return visible;
+
+    const invScale = markerScreenScale > 0 ? 1 / markerScreenScale : 1;
+    type Box = { x1: number; y1: number; x2: number; y2: number };
+    const placedBoxes: Box[] = [];
+
+    const makeBox = (px: number, py: number, name: string): Box => {
+      const sx = px * invScale;
+      const sy = py * invScale;
+      const w = Math.max(56, name.length * 6.5 + 12);
+      const h = 16;
+      return {
+        x1: sx - w / 2,
+        x2: sx + w / 2,
+        y1: sy - 24,
+        y2: sy - 24 + h,
+      };
+    };
+
+    const overlaps = (a: Box, b: Box) =>
+      !(a.x2 < b.x1 || a.x1 > b.x2 || a.y2 < b.y1 || a.y1 > b.y2);
+
+    // Ưu tiên 1: điểm đang hover và điểm đang chọn luôn hiện nhãn
+    for (const dest of sortedDestinations) {
+      if (dest.id === hoveredDestId || dest.id === selectedDestinationId) {
+        visible.add(dest.id);
+        placedBoxes.push(makeBox(dest.px, dest.py, dest.name));
+      }
+    }
+
+    // Ưu tiên 2: các điểm khác chỉ hiện nhãn nếu không chồng lên nhãn đã đặt
+    for (const dest of sortedDestinations) {
+      if (visible.has(dest.id)) continue;
+      const box = makeBox(dest.px, dest.py, dest.name);
+      if (!placedBoxes.some((b) => overlaps(box, b))) {
+        visible.add(dest.id);
+        placedBoxes.push(box);
+      }
+    }
+
+    return visible;
+  }, [sortedDestinations, markerScreenScale, hoveredDestId, selectedDestinationId]);
 
   // 6. Xác định thông báo Badge trạng thái
   const badgeMessage = useMemo(() => {
@@ -533,7 +597,7 @@ export const MapView: React.FC<MapViewProps> = ({
     if (!activeMap) {
       if (isMapLoading) return '⏳ Đang tải bản đồ từ máy chủ...';
       if (mapError) return `❌ Lỗi bản đồ: ${mapError}`;
-      return '⚠️ Đang chờ bản đồ từ ROS';
+      return '⚠️ Chưa nhận bản đồ Gazebo';
     }
 
     if (!isBackendConnected) {
@@ -560,9 +624,10 @@ export const MapView: React.FC<MapViewProps> = ({
     }
 
     return null;
-  }, [isPassengerMode, passengerMapStatus, activeMap, isMapLoading, mapError, isBackendConnected, status.simClockStalled, isPoseValid, isFrameMatching, poseFrameId, status.isDataStale]);
+  }, [isPassengerMode, passengerMapStatus, hasValidatedPassengerMapping, activeMap, isMapLoading, mapError, isBackendConnected, status.simClockStalled, isPoseValid, isFrameMatching, poseFrameId, status.isDataStale]);
 
   const mapImageUrl = activeMap?.imageBlobUrl || activeMap?.image_url;
+  const canRenderMapOverlays = !isPassengerMode || (passengerMapStatus === 'available' && hasValidatedPassengerMapping);
 
   return (
     <div
@@ -620,6 +685,19 @@ export const MapView: React.FC<MapViewProps> = ({
         </div>
       )}
 
+      {/* Overlay khi chưa nhận bản đồ Gazebo */}
+      {!isPassengerMode && !activeMap && !isMapLoading && !mapError && (
+        <div className={styles.passengerMapPlaceholder}>
+          <div className={styles.placeholderCard}>
+            <div className={styles.placeholderIcon}>🗺️</div>
+            <p className={styles.placeholderTitle}>Chưa nhận bản đồ Gazebo</p>
+            <p className={styles.placeholderSubtitle}>
+              Hãy khởi chạy mô phỏng Gazebo và hệ thống điều phối ws để tải bản đồ ROS (/map) và danh sách điểm đến.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Overlay khi đang tải bản đồ ROS */}
       {!isPassengerMode && !activeMap && isMapLoading && (
         <div className={styles.mapLoadingOverlay}>
@@ -631,7 +709,8 @@ export const MapView: React.FC<MapViewProps> = ({
       <svg
         ref={svgRef}
         className={styles.svgMap}
-        viewBox={`0 0 ${mapWidth} ${mapHeight}`}
+        viewBox={`0 0 ${svgWidth} ${svgHeight}`}
+        preserveAspectRatio="xMidYMid meet"
         style={{
           transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
           transformOrigin: 'center center',
@@ -639,7 +718,7 @@ export const MapView: React.FC<MapViewProps> = ({
         }}
       >
         {/* Nền bản đồ xám trung tính */}
-        <rect width={mapWidth} height={mapHeight} fill={isPassengerMode ? '#F8FAFC' : '#CDCDCD'} />
+        <rect width={svgWidth} height={svgHeight} fill={isPassengerMode ? '#F8FAFC' : '#CDCDCD'} />
 
         {/* ẢNH NỀN 1: Ảnh OccupancyGrid thực tế từ ROS 2 /map */}
         {!isPassengerMode && mapImageUrl && (
@@ -649,24 +728,24 @@ export const MapView: React.FC<MapViewProps> = ({
             y={0}
             width={mapWidth}
             height={mapHeight}
-            preserveAspectRatio="none"
+            preserveAspectRatio="xMidYMid meet"
           />
         )}
 
-        {/* ẢNH NỀN 2: Ảnh Sơ đồ hành khách PNG */}
+        {/* ẢNH NỀN 2: Ảnh Sơ đồ hành khách PNG vuông (384x384) */}
         {isPassengerMode && passengerMapStatus === 'available' && (
           <image
             href={PASSENGER_MAP_URL}
             x={0}
             y={0}
-            width={mapWidth}
-            height={mapHeight}
-            preserveAspectRatio="none"
+            width={svgWidth}
+            height={svgHeight}
+            preserveAspectRatio="xMidYMid meet"
           />
         )}
 
         {/* Lộ trình di chuyển Nav2 (Path) */}
-        {pathPolylinePoints && (!isPassengerMode || passengerMapStatus === 'available') && (
+        {pathPolylinePoints && canRenderMapOverlays && (
           <polyline
             points={pathPolylinePoints}
             fill="none"
@@ -678,42 +757,53 @@ export const MapView: React.FC<MapViewProps> = ({
         )}
 
         {/* Các điểm đến (Destinations) */}
-        {(!isPassengerMode || passengerMapStatus === 'available') &&
+        {canRenderMapOverlays &&
           sortedDestinations.map((dest) => {
             const isSelected = dest.id === selectedDestinationId;
+            const isHovered = dest.id === hoveredDestId;
+            const showLabel = visibleLabelIds.has(dest.id);
             return (
               <g
                 key={dest.id}
                 transform={`translate(${dest.px}, ${dest.py}) scale(${markerScreenScale})`}
                 style={{ cursor: onDestinationSelect ? 'pointer' : 'default' }}
+                onMouseEnter={() => setHoveredDestId(dest.id)}
+                onMouseLeave={() => setHoveredDestId((prev) => (prev === dest.id ? null : prev))}
                 onClick={(e) => {
                   e.stopPropagation();
                   if (onDestinationSelect) onDestinationSelect(dest.id);
                 }}
               >
+                <title>{dest.name}</title>
                 {isSelected && <circle r={13} fill="#22C55E" opacity={0.25} />}
+                {isHovered && !isSelected && <circle r={11} fill="#3B82F6" opacity={0.2} />}
                 <circle
                   r={isSelected ? 8 : 6}
                   fill={isSelected ? '#16A34A' : '#3B82F6'}
                   stroke="#FFFFFF"
                   strokeWidth={1.5}
                 />
-                <text
-                  y={-10}
-                  textAnchor="middle"
-                  fill={isSelected ? '#15803D' : '#1E293B'}
-                  fontSize={11}
-                  fontWeight={isSelected ? 'bold' : '600'}
-                  className={styles.markerLabel}
-                >
-                  {dest.name}
-                </text>
+                {showLabel && (
+                  <text
+                    y={-11}
+                    textAnchor="middle"
+                    fill={isSelected ? '#15803D' : '#1E293B'}
+                    stroke="#FFFFFF"
+                    strokeWidth={3}
+                    paintOrder="stroke"
+                    fontSize={11}
+                    fontWeight={isSelected || isHovered ? 'bold' : '600'}
+                    className={styles.markerLabel}
+                  >
+                    {dest.name}
+                  </text>
+                )}
               </g>
             );
           })}
 
         {/* Điểm nháp xem trước (Preview Pin) */}
-        {previewMarker && (!isPassengerMode || passengerMapStatus === 'available') && (
+        {previewMarker && canRenderMapOverlays && (
           <g
             transform={`translate(${previewMarker.px}, ${previewMarker.py}) scale(${markerScreenScale})`}
             className={styles.previewPinGroup}
@@ -774,7 +864,7 @@ export const MapView: React.FC<MapViewProps> = ({
         )}
 
         {/* Marker Robot có hướng (đường kính ~18px cố định trên màn hình, không phóng to khi zoom) */}
-        {robotMarker && (!isPassengerMode || passengerMapStatus === 'available') && (
+        {robotMarker && canRenderMapOverlays && (
           <g
             transform={`translate(${robotMarker.px}, ${robotMarker.py}) rotate(${robotMarker.deg}) scale(${markerScreenScale})`}
           >

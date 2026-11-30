@@ -27,8 +27,9 @@ interface RobotContextType {
   dismissVoiceProposal: () => Promise<{ success: boolean; message?: string }>;
   setManualControl: (enable: boolean) => Promise<{ success: boolean; message?: string }>;
   sendManualVelocity: (linear_x: number, angular_z: number, seq?: number, hold_id?: string, signal?: AbortSignal) => Promise<boolean>;
-  upsertDestination: (dest: Destination) => Promise<{ success: boolean; message?: string }>;
-  deleteDestination: (id: string) => Promise<{ success: boolean; message?: string }>;
+  upsertDestination: (dest: Destination & { expected_revision?: number; operation?: 'create' | 'update'; client_request_id?: string }) => Promise<{ success: boolean; message?: string; status?: number }>;
+  setDestinationEnabled: (id: string, enabled: boolean, options?: { expected_revision?: number; map_id?: string }) => Promise<{ success: boolean; message?: string; status?: number }>;
+  deleteDestination: (id: string, options?: { expected_revision?: number; map_id?: string }) => Promise<{ success: boolean; message?: string; status?: number }>;
 }
 
 const DEFAULT_STATUS: RobotStatus = {
@@ -160,8 +161,15 @@ export function RobotProvider({ children }: { children: ReactNode }) {
       setMapError(null);
     } catch (err: any) {
       if (currentSeq === fetchSeqRef.current) {
-        console.warn('Lỗi khi tải bản đồ OccupancyGrid:', err);
-        setMapError(err.message || 'Không thể tải bản đồ từ máy chủ.');
+        const msg = String(err?.message || '');
+        const isNotReady = err?.status === 404 || /404|chưa sẵn sàng|chưa nhận được/i.test(msg);
+        if (isNotReady) {
+          setMapData(null);
+          setMapError(null);
+        } else {
+          console.warn('Lỗi khi tải bản đồ OccupancyGrid:', err);
+          setMapError(msg || 'Không thể tải bản đồ từ máy chủ.');
+        }
         inFlightVersionRef.current = null;
         lastFailedMapRef.current = { version: targetVersion || null, time: Date.now() };
       }
@@ -217,9 +225,14 @@ export function RobotProvider({ children }: { children: ReactNode }) {
         // Tải bản đồ khi WebSocket kết nối thành công hoặc kết nối lại
         fetchMapData();
       } else {
+        setPath(null);
         setStatus((prev) => ({
           ...prev,
+          isConnected: false,
           isDataStale: true,
+          pose: null,
+          navigationState: 'IDLE',
+          hasGoal: false,
           message: 'Đang kết nối lại với máy chủ...',
         }));
       }
@@ -264,9 +277,20 @@ export function RobotProvider({ children }: { children: ReactNode }) {
             lastUpdated: rob.last_updated || Date.now(),
           });
 
-          // Tải bản đồ mới khi phát hiện map_version thay đổi
-          if (rob.map_version && rob.map_version !== activeMapVersionRef.current) {
+          // Tải bản đồ mới khi phát hiện map_version thay đổi, hoặc xóa bản đồ cũ khi nguồn bị ngắt
+          if (!rob.map_version) {
+            if (activeMapVersionRef.current !== null) {
+              activeMapVersionRef.current = null;
+              inFlightVersionRef.current = null;
+              setMapData(null);
+              setMapError(null);
+            }
+          } else if (rob.map_version !== activeMapVersionRef.current) {
             fetchMapData(rob.map_version);
+          }
+
+          if (!rob.is_connected || rob.sim_clock_stalled || (rob.escort?.enabled && !rob.escort?.ws_connected)) {
+            setPath(null);
           }
 
           // Cập nhật danh sách điểm đến khi phát hiện destinations_version thay đổi
@@ -446,23 +470,53 @@ export function RobotProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const upsertDestination = async (dest: Destination) => {
+  const upsertDestination = async (dest: Destination & { expected_revision?: number; operation?: 'create' | 'update'; client_request_id?: string }) => {
     try {
       const res = await apiClient.post<{ success: boolean; message?: string }>('/api/robot/destinations', dest);
       await refreshDestinations();
       return res;
     } catch (err: any) {
-      return { success: false, message: err.message };
+      return { success: false, message: err.message, status: err.status };
     }
   };
 
-  const deleteDestination = async (id: string) => {
+  const setDestinationEnabled = async (
+    id: string,
+    enabled: boolean,
+    options?: { expected_revision?: number; map_id?: string }
+  ) => {
     try {
-      const res = await apiClient.delete<{ success: boolean; message?: string }>(`/api/robot/destinations/${encodeURIComponent(id)}`);
+      const res = await apiClient.patch<{ success: boolean; message?: string }>(
+        `/api/robot/destinations/${encodeURIComponent(id)}/enabled`,
+        {
+          enabled,
+          expected_revision: options?.expected_revision,
+          map_id: options?.map_id,
+        }
+      );
       await refreshDestinations();
       return res;
     } catch (err: any) {
-      return { success: false, message: err.message };
+      return { success: false, message: err.message, status: err.status };
+    }
+  };
+
+  const deleteDestination = async (id: string, options?: { expected_revision?: number; map_id?: string }) => {
+    try {
+      const params = new URLSearchParams();
+      if (options?.expected_revision !== undefined) {
+        params.set('expected_revision', String(options.expected_revision));
+      }
+      if (options?.map_id) {
+        params.set('map_id', options.map_id);
+      }
+      const qs = params.toString();
+      const url = `/api/robot/destinations/${encodeURIComponent(id)}${qs ? `?${qs}` : ''}`;
+      const res = await apiClient.delete<{ success: boolean; message?: string }>(url);
+      await refreshDestinations();
+      return res;
+    } catch (err: any) {
+      return { success: false, message: err.message, status: err.status };
     }
   };
 
@@ -492,6 +546,7 @@ export function RobotProvider({ children }: { children: ReactNode }) {
         setManualControl,
         sendManualVelocity,
         upsertDestination,
+        setDestinationEnabled,
         deleteDestination,
       }}
     >

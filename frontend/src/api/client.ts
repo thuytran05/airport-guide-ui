@@ -199,7 +199,9 @@ class ApiClient {
           } catch {
             // ignore
           }
-          throw new Error(errorDetail);
+          const err: any = new Error(errorDetail);
+        err.status = response.status;
+        throw err;
         }
 
         // Với giao diện hành khách, tự động lấy lại session_token mới và thử lại 1 lần duy nhất
@@ -222,7 +224,9 @@ class ApiClient {
         } catch {
           // ignore
         }
-        throw new Error(errorDetail);
+        const err: any = new Error(errorDetail);
+        err.status = response.status;
+        throw err;
       }
 
       return (await response.json()) as T;
@@ -249,6 +253,13 @@ class ApiClient {
   put<T>(endpoint: string, body?: any): Promise<T> {
     return this.request<T>(endpoint, {
       method: 'PUT',
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  }
+
+  patch<T>(endpoint: string, body?: any): Promise<T> {
+    return this.request<T>(endpoint, {
+      method: 'PATCH',
       body: body ? JSON.stringify(body) : undefined,
     });
   }

@@ -89,6 +89,9 @@ export interface EscortStatus {
   catalog_read_only: boolean;
   catalog_stale: boolean;
   catalog_source_file?: string | null;
+  map_id?: string | null;
+  revision?: number | null;
+  admin_write_enabled?: boolean;
   categories: EscortCategory[];
   supported_actions: string[];
   mission_state: string;

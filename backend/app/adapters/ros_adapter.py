@@ -441,6 +441,12 @@ class RosRobotAdapter(BaseRobotAdapter):
         self._escort_catalog_stale: bool = True
         self._escort_catalog_read_only: bool = True
         self._escort_catalog_source_file: Optional[str] = None
+        self._escort_catalog_map_id: Optional[str] = None
+        self._escort_catalog_revision: Optional[int] = None
+        self._escort_admin_write_enabled: bool = False
+        self._escort_admin_pending: Dict[str, threading.Event] = {}
+        self._escort_admin_results: collections.OrderedDict[str, Dict[str, Any]] = collections.OrderedDict()
+        self._pub_escort_places_admin_request = None
         self._escort_categories: List[Dict[str, Any]] = []
         self._escort_supported_actions: List[str] = ["navigate_id", "text_nlu", "cancel", "replace_id"]
         self._escort_mission_state: str = "IDLE"
@@ -522,6 +528,7 @@ class RosRobotAdapter(BaseRobotAdapter):
             ("escort_nav_status", self._on_escort_nav_status, "_sub_escort_nav_status"),
             ("escort_tracking_session", self._on_escort_tracking_session, "_sub_escort_tracking"),
             ("escort_voice_feedback", self._on_escort_voice_feedback, "_sub_escort_feedback"),
+            ("escort_places_admin_result", self._on_escort_places_admin_result, "_sub_escort_places_admin_result"),
         ]
         for key, cb, attr in sub_specs:
             cfg = self._cfg.get_topic(key)
@@ -536,6 +543,12 @@ class RosRobotAdapter(BaseRobotAdapter):
             qos = _build_qos(req_cfg.qos)
             self._pub_escort_ui_request = self._node.create_publisher(String, req_cfg.name, qos)
             logger.info(f"Escort created publisher: {req_cfg.name}")
+
+        admin_req_cfg = self._cfg.get_topic("escort_places_admin_request")
+        if admin_req_cfg and admin_req_cfg.enabled:
+            qos = _build_qos(admin_req_cfg.qos)
+            self._pub_escort_places_admin_request = self._node.create_publisher(String, admin_req_cfg.name, qos)
+            logger.info(f"Escort created publisher: {admin_req_cfg.name}")
 
     def _on_escort_places_catalog(self, msg: String):
         try:
@@ -579,15 +592,189 @@ class RosRobotAdapter(BaseRobotAdapter):
             })
 
         with self._lock:
-            changed = (converted != self._destinations) or (categories != self._escort_categories) or self._escort_catalog_stale
+            new_map_id = data.get("map_id")
+            raw_rev = data.get("revision")
+            new_rev = int(raw_rev) if raw_rev is not None else None
+            new_admin_write = bool(data.get("admin_write_enabled", not bool(data.get("read_only", True))))
+            changed = (
+                (converted != self._destinations)
+                or (categories != self._escort_categories)
+                or self._escort_catalog_stale
+                or (new_map_id != getattr(self, "_escort_catalog_map_id", None))
+                or (new_rev != getattr(self, "_escort_catalog_revision", None))
+                or (new_admin_write != getattr(self, "_escort_admin_write_enabled", False))
+            )
             self._destinations = converted
             self._escort_categories = categories
-            self._escort_catalog_read_only = bool(data.get("read_only", True))
+            self._escort_catalog_read_only = bool(data.get("read_only", not new_admin_write))
             self._escort_catalog_source_file = data.get("source_file")
+            self._escort_catalog_map_id = str(new_map_id) if new_map_id is not None else None
+            self._escort_catalog_revision = new_rev
+            self._escort_admin_write_enabled = new_admin_write
             self._escort_catalog_stale = False
             self._escort_last_catalog_mono = time.monotonic()
             if changed:
                 self._destinations_version = getattr(self, "_destinations_version", 0) + 1
+
+    def _on_escort_places_admin_result(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except Exception as e:
+            logger.warning(f"Lỗi parse /voice/places_admin_result: {e}")
+            return
+        if not isinstance(data, dict):
+            return
+        cid = str(data.get("client_request_id") or "")
+        if not cid:
+            return
+        with self._lock:
+            if not hasattr(self, "_escort_admin_results"):
+                self._escort_admin_results = collections.OrderedDict()
+            if not hasattr(self, "_escort_admin_pending"):
+                self._escort_admin_pending = {}
+            self._escort_admin_results[cid] = data
+            while len(self._escort_admin_results) > 100:
+                self._escort_admin_results.popitem(last=False)
+            ev = self._escort_admin_pending.get(cid)
+            if ev is not None:
+                ev.set()
+
+    def _execute_escort_places_admin_op(
+        self,
+        *,
+        operation: str,
+        destination_id: str,
+        place: Optional[Dict[str, Any]] = None,
+        enabled: Optional[bool] = None,
+        expected_revision: Optional[int] = None,
+        map_id: Optional[str] = None,
+        is_admin: bool = False,
+        client_request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not is_admin:
+            return {
+                "success": False,
+                "code": "FORBIDDEN_ADMIN_REQUIRED",
+                "message": "Chỉ tài khoản Admin đã xác thực mới được chỉnh sửa danh mục điểm đến.",
+            }
+        dest_id = str(destination_id or "").strip()
+        if not dest_id:
+            return {"success": False, "code": "INVALID_REQUEST", "message": "ID điểm đến không được để trống."}
+
+        ev: Optional[threading.Event] = None
+        cid = client_request_id or f"adm-{operation}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
+        with self._lock:
+            ws_alive, _ = self._evaluate_escort_liveness_locked(time.monotonic())
+            if not ws_alive or self._escort_catalog_stale:
+                return {
+                    "success": False,
+                    "code": "WS_DISCONNECTED",
+                    "message": "Mất kết nối tới hệ thống điều phối ws; không thể lưu thay đổi.",
+                }
+            if not getattr(self, "_escort_admin_write_enabled", False):
+                return {
+                    "success": False,
+                    "code": "CATALOG_READ_ONLY",
+                    "message": "Catalog hiện đang ở chế độ chỉ đọc (places.json).",
+                }
+            cur_map_id = getattr(self, "_escort_catalog_map_id", None)
+            cur_rev = getattr(self, "_escort_catalog_revision", None)
+            if map_id is not None and cur_map_id and str(map_id) != str(cur_map_id):
+                return {
+                    "success": False,
+                    "code": "MAP_ID_MISMATCH",
+                    "message": f"Bản đồ đã thay đổi ({cur_map_id}); vui lòng tải lại dữ liệu mới.",
+                    "map_id": cur_map_id,
+                    "revision": cur_rev,
+                }
+            if expected_revision is not None and cur_rev is not None and int(expected_revision) != int(cur_rev):
+                return {
+                    "success": False,
+                    "code": "REVISION_CONFLICT",
+                    "message": f"Dữ liệu đã thay đổi sang phiên bản {cur_rev} bởi phiên khác. Vui lòng tải lại dữ liệu mới.",
+                    "map_id": cur_map_id,
+                    "revision": cur_rev,
+                }
+            if (
+                self._escort_mission_state != "IDLE"
+                and self._escort_active_mission
+                and self._escort_active_mission.get("destination_id") == dest_id
+            ):
+                return {
+                    "success": False,
+                    "code": "TARGET_IN_ACTIVE_MISSION",
+                    "message": f"Không thể thay đổi điểm '{dest_id}' khi đang có chuyến dẫn đường tới điểm này.",
+                }
+            pub = getattr(self, "_pub_escort_places_admin_request", None)
+            if pub is None:
+                return {
+                    "success": False,
+                    "code": "PUBLISHER_UNAVAILABLE",
+                    "message": "Kênh /voice/places_admin_request chưa sẵn sàng.",
+                }
+            if not hasattr(self, "_escort_admin_pending"):
+                self._escort_admin_pending = {}
+            ev = threading.Event()
+            self._escort_admin_pending[cid] = ev
+            req_payload: Dict[str, Any] = {
+                "client_request_id": cid,
+                "gateway_asserted_admin": True,
+                "map_id": str(map_id or cur_map_id or ""),
+                "expected_revision": int(expected_revision) if expected_revision is not None else cur_rev,
+                "operation": operation,
+                "destination_id": dest_id,
+            }
+            if place is not None:
+                req_payload["place"] = place
+            if enabled is not None:
+                req_payload["enabled"] = bool(enabled)
+
+        try:
+            pub.publish(String(data=json.dumps(req_payload, ensure_ascii=False)))
+        except Exception as e:
+            with self._lock:
+                self._escort_admin_pending.pop(cid, None)
+            return {
+                "success": False,
+                "code": "PUBLISH_FAILED",
+                "message": f"Không thể gửi yêu cầu tới ws: {e}",
+            }
+
+        signaled = ev.wait(timeout=10.0)
+        with self._lock:
+            self._escort_admin_pending.pop(cid, None)
+            res = (getattr(self, "_escort_admin_results", {}) or {}).get(cid)
+
+        if not signaled or not isinstance(res, dict):
+            return {
+                "success": False,
+                "code": "TIMEOUT",
+                "message": "Hết thời gian chờ xác nhận từ hệ thống ws; chưa xác nhận đã lưu.",
+            }
+
+        if res.get("ok"):
+            event_logger.add_event(
+                "SUCCESS",
+                "DESTINATION",
+                res.get("message") or f"Đã {operation} điểm '{dest_id}' (revision={res.get('revision')})",
+            )
+            return {
+                "success": True,
+                "code": res.get("status", "OK"),
+                "message": res.get("message") or f"Đã lưu điểm '{dest_id}' thành công.",
+                "revision": res.get("revision"),
+                "map_id": res.get("map_id"),
+                "destination_id": dest_id,
+            }
+
+        return {
+            "success": False,
+            "code": res.get("status") or "REJECTED",
+            "message": res.get("message") or "Hệ thống ws từ chối yêu cầu quản trị điểm đến.",
+            "revision": res.get("revision"),
+            "map_id": res.get("map_id"),
+            "destination_id": dest_id,
+        }
 
     def _resolve_escort_owner_locked(self, mission: Optional[Dict[str, Any]]) -> str:
         if not mission:
@@ -1345,6 +1532,13 @@ class RosRobotAdapter(BaseRobotAdapter):
                 ws_alive, _ = self._evaluate_escort_liveness_locked(now_mono)
                 result["is_connected"] = bool(ws_alive)
                 if not ws_alive:
+                    result["is_data_stale"] = True
+                    result["pose"] = None
+                    result["map_version"] = None
+                    result["navigation_state"] = "IDLE"
+                    result["has_goal"] = False
+                    result["distance_remaining"] = None
+                    result["estimated_time_remaining"] = None
                     result["message"] = "Mất kết nối tới hệ thống điều phối ws."
                 result["escort"] = {
                     "enabled": True,
@@ -1352,10 +1546,13 @@ class RosRobotAdapter(BaseRobotAdapter):
                     "catalog_read_only": self._escort_catalog_read_only,
                     "catalog_stale": self._escort_catalog_stale,
                     "catalog_source_file": self._escort_catalog_source_file,
+                    "map_id": getattr(self, "_escort_catalog_map_id", None),
+                    "revision": getattr(self, "_escort_catalog_revision", None),
+                    "admin_write_enabled": getattr(self, "_escort_admin_write_enabled", False),
                     "categories": list(self._escort_categories),
                     "supported_actions": list(self._escort_supported_actions),
-                    "mission_state": self._escort_mission_state,
-                    "active_mission": dict(self._escort_active_mission) if self._escort_active_mission else None,
+                    "mission_state": self._escort_mission_state if ws_alive else "IDLE",
+                    "active_mission": dict(self._escort_active_mission) if (ws_alive and self._escort_active_mission) else None,
                     "last_terminal_mission": dict(self._escort_last_terminal_mission) if self._escort_last_terminal_mission else None,
                     "recent_requests": list(self._escort_recent_requests),
                     "last_feedback": dict(self._escort_last_feedback) if self._escort_last_feedback else None,
@@ -1371,6 +1568,16 @@ class RosRobotAdapter(BaseRobotAdapter):
                 result["sim_restarted"] = self._sim_restarted and not (
                     self._pose_received_epoch == self._pose_epoch
                 )
+                if self._clock_stalled or result["sim_restarted"]:
+                    result["pose"] = None
+                    result["map_version"] = None
+                if self._clock_stalled and result["navigation_state"] in (
+                    "PENDING", "ACCEPTED", "NAVIGATING", "PAUSING", "PAUSED"
+                ):
+                    result["navigation_state"] = "IDLE"
+                    result["has_goal"] = False
+                    result["distance_remaining"] = None
+                    result["estimated_time_remaining"] = None
 
             return result
 
@@ -1622,14 +1829,74 @@ class RosRobotAdapter(BaseRobotAdapter):
         with self._lock:
             return getattr(self, "_destinations_version", 0)
 
-    def upsert_destination(self, destination: Dict[str, Any]) -> Dict[str, Any]:
+    def upsert_destination(self, destination: Dict[str, Any], is_admin: bool = False) -> Dict[str, Any]:
         """
         Thêm mới hoặc cập nhật một điểm đến lưu bền vững (Admin).
         Nếu không thể lưu ra file YAML (ví dụ filesystem read-only), báo lỗi thực tế và không lưu vào bộ nhớ.
         File I/O được thực hiện ngoài self._lock (dưới self._io_lock) để không chặn watchdog hay các lệnh vận tốc.
         """
         if getattr(self, "_escort_mode", False):
-            return {"success": False, "message": "Danh mục điểm đến ở chế độ Escort chỉ đọc từ ws; không cho phép sửa tại web."}
+            dest_id = str(destination.get("id") or "").strip()
+            name = str(destination.get("name") or "").strip()
+            if not dest_id:
+                return {"success": False, "code": "INVALID_REQUEST", "message": "ID điểm đến không được để trống."}
+            if not name:
+                return {"success": False, "code": "INVALID_REQUEST", "message": "Tên điểm đến không được để trống."}
+            pose = destination.get("pose") or {}
+            pos = pose.get("position") or {}
+            ori = pose.get("orientation") or {}
+            try:
+                x = float(pos.get("x", 0.0))
+                y = float(pos.get("y", 0.0))
+                qx = float(ori.get("x", 0.0))
+                qy = float(ori.get("y", 0.0))
+                qz = float(ori.get("z", 0.0))
+                qw = float(ori.get("w", 1.0))
+            except (TypeError, ValueError):
+                return {"success": False, "code": "INVALID_POSE", "message": "Tọa độ pose không hợp lệ."}
+            if not (math.isfinite(x) and math.isfinite(y)):
+                return {"success": False, "code": "INVALID_POSE", "message": "Tọa độ X, Y phải là số hữu hạn."}
+            yaw = quaternion_to_yaw(qx, qy, qz, qw)
+            with self._lock:
+                exists = any(d.get("id") == dest_id for d in self._destinations)
+                existing_dest = next((d for d in self._destinations if d.get("id") == dest_id), None)
+            op = str(destination.get("operation") or ("update" if exists else "create")).strip().lower()
+            if op not in ("create", "update"):
+                op = "update" if exists else "create"
+            aliases = destination.get("aliases")
+            if aliases is None:
+                aliases = list(existing_dest.get("aliases") or []) if existing_dest else [name.lower()]
+            place_payload: Dict[str, Any] = {
+                "name": name,
+                "description": str(
+                    destination.get("description")
+                    if destination.get("description") is not None
+                    else (existing_dest.get("description", "") if existing_dest else "")
+                ),
+                "category": str(
+                    destination.get("category")
+                    if destination.get("category") is not None
+                    else (existing_dest.get("category", "") if existing_dest else "")
+                ),
+                "aliases": [str(a).strip() for a in aliases if str(a).strip()],
+                "enabled": bool(
+                    destination.get("enabled")
+                    if destination.get("enabled") is not None
+                    else (existing_dest.get("enabled", True) if existing_dest else True)
+                ),
+                "x": x,
+                "y": y,
+                "yaw": float(yaw),
+            }
+            return self._execute_escort_places_admin_op(
+                operation=op,
+                destination_id=dest_id,
+                place=place_payload,
+                expected_revision=destination.get("expected_revision"),
+                map_id=destination.get("map_id"),
+                is_admin=is_admin,
+                client_request_id=destination.get("client_request_id"),
+            )
         dest_id = destination.get("id")
         name = destination.get("name")
         if not dest_id or not str(dest_id).strip():
@@ -1707,7 +1974,35 @@ class RosRobotAdapter(BaseRobotAdapter):
                 with self._lock:
                     self._pending_dest_modifications.discard(dest_id)
 
-    def delete_destination(self, destination_id: str) -> Dict[str, Any]:
+    def set_destination_enabled(
+        self,
+        destination_id: str,
+        enabled: bool,
+        expected_revision: Optional[int] = None,
+        map_id: Optional[str] = None,
+        is_admin: bool = False,
+        client_request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not getattr(self, "_escort_mode", False):
+            return {"success": False, "code": "UNSUPPORTED", "message": "Chỉ hỗ trợ bật/tắt điểm đến trong chế độ Escort."}
+        return self._execute_escort_places_admin_op(
+            operation="set_enabled",
+            destination_id=destination_id,
+            enabled=bool(enabled),
+            expected_revision=expected_revision,
+            map_id=map_id,
+            is_admin=is_admin,
+            client_request_id=client_request_id,
+        )
+
+    def delete_destination(
+        self,
+        destination_id: str,
+        expected_revision: Optional[int] = None,
+        map_id: Optional[str] = None,
+        is_admin: bool = False,
+        client_request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Xóa một điểm đến lưu bền vững (Admin).
         - Yêu cầu destination_id hợp lệ.
@@ -1716,7 +2011,14 @@ class RosRobotAdapter(BaseRobotAdapter):
         - Giao dịch an toàn: Chỉ commit bộ nhớ khi ghi file thành công.
         """
         if getattr(self, "_escort_mode", False):
-            return {"success": False, "message": "Danh mục điểm đến ở chế độ Escort chỉ đọc từ ws; không cho phép xóa tại web."}
+            return self._execute_escort_places_admin_op(
+                operation="delete",
+                destination_id=destination_id,
+                expected_revision=expected_revision,
+                map_id=map_id,
+                is_admin=is_admin,
+                client_request_id=client_request_id,
+            )
         dest_id = str(destination_id).strip()
         if not dest_id:
             return {"success": False, "message": "ID điểm đến không được để trống"}
@@ -2971,6 +3273,12 @@ class RosRobotAdapter(BaseRobotAdapter):
         with self._lock:
             if not self._map_version or not self._map_png:
                 return None
+            if self._cfg.use_sim_time and self._clock_stalled:
+                return None
+            if getattr(self, "_escort_mode", False):
+                ws_alive, _ = self._evaluate_escort_liveness_locked(time.monotonic())
+                if not ws_alive:
+                    return None
             return {
                 "status": "ready",
                 "map_version": self._map_version,

@@ -438,6 +438,28 @@ profiles:
           durability: "volatile"
           depth: 10
         description: "Luồng sự kiện phản hồi tức thời từ Voice"
+      escort_places_admin_request:
+        name: "/voice/places_admin_request"
+        type: "std_msgs/msg/String"
+        direction: "publish"
+        enabled: true
+        required: false
+        qos:
+          reliability: "reliable"
+          durability: "volatile"
+          depth: 10
+        description: "Yêu cầu quản trị điểm đến (CRUD) gửi từ Admin Web Gateway sang ws"
+      escort_places_admin_result:
+        name: "/voice/places_admin_result"
+        type: "std_msgs/msg/String"
+        direction: "subscribe"
+        enabled: true
+        required: false
+        qos:
+          reliability: "reliable"
+          durability: "volatile"
+          depth: 10
+        description: "Kết quả xử lý yêu cầu quản trị điểm đến từ ws"
     services:
       voice_start:
         enabled: false

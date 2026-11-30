@@ -28,6 +28,20 @@ class DestinationUpsertRequest(BaseModel):
     name: str
     map_id: str = "map"
     pose: Dict[str, Any]
+    description: Optional[str] = None
+    category: Optional[str] = None
+    aliases: Optional[List[str]] = None
+    enabled: Optional[bool] = None
+    expected_revision: Optional[int] = None
+    operation: Optional[str] = None
+    client_request_id: Optional[str] = None
+
+
+class DestinationEnabledRequest(BaseModel):
+    enabled: bool
+    expected_revision: Optional[int] = None
+    map_id: Optional[str] = None
+    client_request_id: Optional[str] = None
 
 class ManualControlRequest(BaseModel):
     enable: bool
@@ -164,6 +178,18 @@ async def get_destinations(
     """Lấy danh sách các điểm đến trên bản đồ"""
     return adapter.get_destinations()
 
+def _raise_for_escort_admin_error(res: Dict[str, Any]) -> None:
+    code = str(res.get("code") or "")
+    msg = res.get("message") or "Không thể cập nhật danh mục điểm đến."
+    if code in ("FORBIDDEN_ADMIN_REQUIRED", "CATALOG_READ_ONLY"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
+    if code in ("REVISION_CONFLICT", "MAP_ID_MISMATCH", "TARGET_IN_ACTIVE_MISSION"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=msg)
+    if code in ("WS_DISCONNECTED", "TIMEOUT", "PUBLISHER_UNAVAILABLE"):
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=msg)
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=msg)
+
+
 @router.post("/destinations")
 async def upsert_destination(
     req: DestinationUpsertRequest,
@@ -172,21 +198,64 @@ async def upsert_destination(
 ):
     """Thêm hoặc cập nhật điểm đến (chỉ dành cho Admin đã đăng nhập)"""
     if getattr(adapter, "_escort_mode", False):
-        raise HTTPException(status_code=403, detail="Danh mục điểm đến ở chế độ Escort chỉ đọc từ ws.")
+        res = await anyio.to_thread.run_sync(
+            lambda: adapter.upsert_destination(req.model_dump(), is_admin=(current_user.role == UserRole.ADMIN))
+        )
+        if not res.get("success"):
+            _raise_for_escort_admin_error(res)
+        return res
     res = await anyio.to_thread.run_sync(adapter.upsert_destination, req.model_dump())
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("message"))
     return res
 
+
+@router.patch("/destinations/{destination_id}/enabled")
+async def set_destination_enabled(
+    destination_id: str,
+    req: DestinationEnabledRequest,
+    current_user: User = Depends(require_role(UserRole.ADMIN)),
+    adapter: BaseRobotAdapter = Depends(get_robot_adapter)
+):
+    """Bật/tắt điểm đến (chỉ dành cho Admin đã đăng nhập)"""
+    if not getattr(adapter, "_escort_mode", False):
+        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ bật/tắt điểm đến trong chế độ Escort.")
+    res = await anyio.to_thread.run_sync(
+        lambda: adapter.set_destination_enabled(
+            destination_id,
+            req.enabled,
+            expected_revision=req.expected_revision,
+            map_id=req.map_id,
+            is_admin=(current_user.role == UserRole.ADMIN),
+            client_request_id=req.client_request_id,
+        )
+    )
+    if not res.get("success"):
+        _raise_for_escort_admin_error(res)
+    return res
+
+
 @router.delete("/destinations/{destination_id}")
 async def delete_destination(
     destination_id: str,
+    expected_revision: Optional[int] = Query(None),
+    map_id: Optional[str] = Query(None),
     current_user: User = Depends(require_role(UserRole.ADMIN)),
     adapter: BaseRobotAdapter = Depends(get_robot_adapter)
 ):
     """Xóa điểm đến theo ID (chỉ dành cho Admin đã đăng nhập)"""
     if getattr(adapter, "_escort_mode", False):
-        raise HTTPException(status_code=403, detail="Danh mục điểm đến ở chế độ Escort chỉ đọc từ ws.")
+        res = await anyio.to_thread.run_sync(
+            lambda: adapter.delete_destination(
+                destination_id,
+                expected_revision=expected_revision,
+                map_id=map_id,
+                is_admin=(current_user.role == UserRole.ADMIN),
+            )
+        )
+        if not res.get("success"):
+            _raise_for_escort_admin_error(res)
+        return res
     res = await anyio.to_thread.run_sync(adapter.delete_destination, destination_id)
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("message"))
