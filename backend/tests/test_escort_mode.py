@@ -670,3 +670,89 @@ def test_escort_places_admin_crud_contract_and_guards(monkeypatch):
         app.dependency_overrides.pop(get_robot_adapter, None)
 
 
+def test_escort_manual_dpad_contract_and_lock_reasons(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.adapters.factory import get_robot_adapter
+
+    monkeypatch.setenv("ROBOT_PROFILE", "escort")
+    ad = _create_isolated_escort_adapter()
+    ad._pub_escort_manual_request = DummyPublisher()
+
+    app.dependency_overrides[get_robot_adapter] = lambda: ad
+    try:
+        client = TestClient(app)
+        admin1_token = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).json()["access_token"]
+        admin2_token = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).json()["access_token"]
+        pax_token = client.post("/api/auth/session").json()["session_token"]
+
+        adm1_hdr = {"Authorization": f"Bearer {admin1_token}"}
+        adm2_hdr = {"Authorization": f"Bearer {admin2_token}"}
+        pax_hdr = {"Authorization": f"Bearer {pax_token}"}
+
+        # 1. Offline -> Robot chưa kết nối, POST /control/velocity -> 503
+        st_off = client.get("/api/robot/status", headers=adm1_hdr).json()
+        assert st_off["can_manual_control"] is False
+        assert st_off["manual_lock_reason"] == "Robot chưa kết nối"
+        assert client.post("/api/robot/control/velocity", json={"linear_x": 0.25, "angular_z": 0.0}, headers=adm1_hdr).status_code == 503
+
+        # 2. ws online nhưng chưa công bố capability manual_control -> khóa & 403
+        ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+            "mission_state": "IDLE",
+            "supported_actions": ["navigate_id", "text_nlu", "cancel", "replace_id"],
+        })))
+        st_unsup = client.get("/api/robot/status", headers=adm1_hdr).json()
+        assert st_unsup["can_manual_control"] is False
+        assert st_unsup["manual_lock_reason"] == "Hệ thống ws chưa hỗ trợ điều khiển tay"
+        assert client.post("/api/robot/control/velocity", json={"linear_x": 0.25, "angular_z": 0.0}, headers=adm1_hdr).status_code == 403
+
+        # 3. ws công bố manual_control -> Admin sẵn sàng lái, Passenger bị chặn 403
+        ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+            "mission_state": "IDLE",
+            "supported_actions": ["navigate_id", "cancel", "manual_control"],
+        })))
+        st_ready = client.get("/api/robot/status", headers=adm1_hdr).json()
+        assert st_ready["can_manual_control"] is True
+        assert st_ready["manual_lock_reason"] is None
+
+        assert client.post("/api/robot/control/velocity", json={"linear_x": 0.25, "angular_z": 0.0}, headers=pax_hdr).status_code == 403
+        r_drv = client.post("/api/robot/control/velocity", json={"linear_x": 0.25, "angular_z": 0.0, "seq": 1, "hold_id": "h1"}, headers=adm1_hdr)
+        assert r_drv.status_code == 200
+        assert ad._pub_cmd_vel is None
+        sent = ad._pub_escort_manual_request.published[-1]
+        assert sent["gateway_asserted_admin"] is True
+        assert sent["linear_x"] == 0.25
+        assert sent["hold_id"] == "h1"
+
+        # 4. Admin thứ 2 bị khóa khi Admin 1 đang giữ lái -> 409
+        st_adm2 = client.get("/api/robot/status", headers=adm2_hdr).json()
+        assert st_adm2["can_manual_control"] is False
+        assert st_adm2["manual_lock_reason"] == "Admin khác đang lái"
+        assert client.post("/api/robot/control/velocity", json={"linear_x": 0.25, "angular_z": 0.0, "seq": 1, "hold_id": "h2"}, headers=adm2_hdr).status_code == 409
+
+        # Nhả tay (0, 0) -> trả quyền rảnh
+        assert client.post("/api/robot/control/velocity", json={"linear_x": 0.0, "angular_z": 0.0, "seq": 2, "hold_id": "h1"}, headers=adm1_hdr).status_code == 200
+        assert client.get("/api/robot/status", headers=adm2_hdr).json()["can_manual_control"] is True
+
+        # 5. Đang dẫn khách -> khóa "Đang dẫn khách" & 409
+        ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+            "mission_state": "NAVIGATING",
+            "supported_actions": ["navigate_id", "cancel", "manual_control"],
+            "active_mission": {"mission_id": "m1", "destination_id": "checkin", "destination_name": "Quầy", "status": "NAVIGATING"},
+        })))
+        st_nav = client.get("/api/robot/status", headers=adm1_hdr).json()
+        assert st_nav["can_manual_control"] is False
+        assert st_nav["manual_lock_reason"] == "Đang dẫn khách"
+        assert client.post("/api/robot/control/velocity", json={"linear_x": 0.25, "angular_z": 0.0}, headers=adm1_hdr).status_code == 409
+
+        # 6. Chuyến kết thúc -> tự mở lại
+        ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+            "mission_state": "IDLE",
+            "supported_actions": ["navigate_id", "cancel", "manual_control"],
+            "active_mission": None,
+        })))
+        assert client.get("/api/robot/status", headers=adm1_hdr).json()["can_manual_control"] is True
+    finally:
+        app.dependency_overrides.pop(get_robot_adapter, None)
+
+

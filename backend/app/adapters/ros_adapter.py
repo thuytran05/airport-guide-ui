@@ -3081,11 +3081,68 @@ class RosRobotAdapter(BaseRobotAdapter):
         angular_z: float,
         operator_id: str = "",
         seq: int = 0,
-        hold_id: str = ""
+        hold_id: str = "",
+        is_admin: bool = False,
     ) -> Dict[str, Any]:
         with self._lock:
             if getattr(self, "_escort_mode", False):
-                return {"success": False, "message": "Phát lệnh vận tốc bị khóa hoàn toàn trong chế độ Escort."}
+                if not is_admin:
+                    return {
+                        "success": False,
+                        "code": "FORBIDDEN_ADMIN_REQUIRED",
+                        "message": "Chỉ tài khoản Admin đã xác thực mới được điều khiển tay.",
+                    }
+                ws_alive, _ = self._evaluate_escort_liveness_locked(time.monotonic())
+                if not ws_alive:
+                    return {
+                        "success": False,
+                        "code": "WS_DISCONNECTED",
+                        "message": "Robot chưa kết nối tới hệ thống điều phối ws.",
+                    }
+                supported_actions = getattr(self, "_escort_supported_actions", []) or []
+                escort_manual_supported = any(
+                    a in supported_actions for a in ("manual_control", "teleop", "manual_velocity")
+                )
+                pub_manual = getattr(self, "_pub_escort_manual_request", None)
+                if not escort_manual_supported or pub_manual is None:
+                    return {
+                        "success": False,
+                        "code": "UNSUPPORTED",
+                        "message": "Hệ thống ws chưa công bố hợp đồng điều khiển tay; không publish trực tiếp xuống /cmd_vel.",
+                    }
+                if self._escort_mission_state != "IDLE" or self._escort_active_mission:
+                    return {
+                        "success": False,
+                        "code": "BUSY",
+                        "message": "Đang dẫn khách; không thể điều khiển tay.",
+                    }
+                if self._manual_operator_id and operator_id and self._manual_operator_id != operator_id:
+                    return {
+                        "success": False,
+                        "code": "LOCKED_BY_OTHER",
+                        "message": "Admin khác đang lái.",
+                    }
+                is_stop_cmd = (abs(linear_x) < 1e-4 and abs(angular_z) < 1e-4)
+                if is_stop_cmd:
+                    self._manual_operator_id = None
+                    self._control_mode = "AUTO"
+                else:
+                    self._manual_operator_id = operator_id or "admin"
+                    self._control_mode = "MANUAL"
+                payload = {
+                    "client_request_id": f"adm-manual-{int(time.time() * 1000)}-{seq}",
+                    "gateway_asserted_admin": True,
+                    "operator_id": operator_id,
+                    "linear_x": float(linear_x),
+                    "angular_z": float(angular_z),
+                    "seq": int(seq),
+                    "hold_id": str(hold_id or ""),
+                }
+                try:
+                    pub_manual.publish(String(data=json.dumps(payload, ensure_ascii=False)))
+                    return {"success": True}
+                except Exception as e:
+                    return {"success": False, "code": "PUBLISH_FAILED", "message": f"Lỗi gửi lệnh lái tới ws: {e}"}
             if not hasattr(self, "_released_hold_ids"):
                 self._released_hold_ids = collections.OrderedDict()
 

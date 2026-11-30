@@ -4,6 +4,7 @@ import logging
 from typing import Dict, Any
 from ..auth.models import UserRole
 from ..adapters.factory import get_robot_adapter
+from ..adapters.base import compute_manual_control_access
 from ..services.event_logger import event_logger
 from .manager import ws_manager
 
@@ -125,39 +126,13 @@ async def telemetry_broadcaster_loop():
                     )
                 )
 
-                can_manual_control = False
-                manual_lock_reason = None
-
                 escort_info = status.get("escort")
                 is_escort = bool(isinstance(escort_info, dict) and escort_info.get("enabled"))
-
-                if is_escort:
-                    can_manual_control = False
-                    manual_lock_reason = "Chế độ Escort đang bật: Điều khiển tay bị khóa hoàn toàn."
-                elif user.role != UserRole.ADMIN:
-                    can_manual_control = False
-                    manual_lock_reason = "Yêu cầu quyền Admin"
-                elif status.get("navigation_state") in ("PENDING", "ACCEPTED", "NAVIGATING", "PAUSING", "PAUSED", "CANCELING") or status.get("has_goal"):
-                    can_manual_control = False
-                    manual_lock_reason = f"Đang có chuyến dẫn đường ({status.get('navigation_state')})"
-                elif status.get("external_goal_active", False):
-                    can_manual_control = False
-                    manual_lock_reason = "Nav2 đang có mục tiêu điều hướng từ nguồn ngoài (RViz)"
-                elif not status.get("is_connected", False):
-                    can_manual_control = False
-                    manual_lock_reason = "Robot chưa kết nối"
-                elif status.get("is_data_stale", False):
-                    can_manual_control = False
-                    manual_lock_reason = "Dữ liệu định vị bị trễ (stale)"
-                elif not status.get("manual_consumer_available", False):
-                    can_manual_control = False
-                    manual_lock_reason = "Đường lệnh điều khiển tay ROS chưa có consumer tiếp nhận"
-                elif current_manual_op and not is_manual_controller:
-                    can_manual_control = False
-                    manual_lock_reason = "Quyền điều khiển đang thuộc về một phiên Admin khác"
-                else:
-                    can_manual_control = True
-                    manual_lock_reason = None
+                can_manual_control, manual_lock_reason = compute_manual_control_access(
+                    status,
+                    is_admin=(user.role == UserRole.ADMIN),
+                    is_manual_controller=is_manual_controller,
+                )
 
                 payload: Dict[str, Any] = {
                     "type": "telemetry",

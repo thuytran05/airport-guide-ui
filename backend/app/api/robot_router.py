@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from ..auth.models import User, UserRole
 from ..auth.dependencies import get_current_user, require_role
 from ..adapters.factory import get_robot_adapter
-from ..adapters.base import BaseRobotAdapter
+from ..adapters.base import BaseRobotAdapter, compute_manual_control_access
 
 router = APIRouter(prefix="/api/robot", tags=["Robot Operations"])
 
@@ -94,36 +94,11 @@ async def get_robot_status(
         )
     )
 
-    can_manual_control = False
-    manual_lock_reason = None
-
-    if is_escort:
-        can_manual_control = False
-        manual_lock_reason = "Chế độ Escort đang bật: Điều khiển tay bị khóa hoàn toàn."
-    elif current_user.role != UserRole.ADMIN:
-        can_manual_control = False
-        manual_lock_reason = "Yêu cầu quyền Admin"
-    elif st.get("navigation_state") in ("PENDING", "ACCEPTED", "NAVIGATING", "PAUSING", "PAUSED", "CANCELING") or st.get("has_goal"):
-        can_manual_control = False
-        manual_lock_reason = f"Đang có chuyến dẫn đường ({st.get('navigation_state')})"
-    elif st.get("external_goal_active", False):
-        can_manual_control = False
-        manual_lock_reason = "Nav2 đang có mục tiêu điều hướng từ nguồn ngoài (RViz)"
-    elif not st.get("is_connected", False):
-        can_manual_control = False
-        manual_lock_reason = "Robot chưa kết nối"
-    elif st.get("is_data_stale", False):
-        can_manual_control = False
-        manual_lock_reason = "Dữ liệu định vị bị trễ (stale)"
-    elif not st.get("manual_consumer_available", False):
-        can_manual_control = False
-        manual_lock_reason = "Đường lệnh điều khiển tay ROS chưa có consumer tiếp nhận"
-    elif current_manual_op and not is_manual_controller:
-        can_manual_control = False
-        manual_lock_reason = "Quyền điều khiển đang thuộc về một phiên Admin khác"
-    else:
-        can_manual_control = True
-        manual_lock_reason = None
+    can_manual_control, manual_lock_reason = compute_manual_control_access(
+        st,
+        is_admin=(current_user.role == UserRole.ADMIN),
+        is_manual_controller=is_manual_controller,
+    )
 
     st["can_manual_control"] = can_manual_control
     st["is_manual_controller"] = is_manual_controller
@@ -487,9 +462,27 @@ async def send_manual_velocity(
     Gửi lệnh vận tốc TwistStamped vào topic /airport/cmd_vel_manual (Admin only).
     Lệnh dừng (0, 0) luôn được chấp nhận từ bất kỳ Admin nào để bảo đảm an toàn.
     """
-    if getattr(adapter, "_escort_mode", False):
-        raise HTTPException(status_code=403, detail="Phát lệnh vận tốc bị khóa hoàn toàn trong chế độ Escort.")
     op_id = current_user.session_id or current_user.id
+    if getattr(adapter, "_escort_mode", False):
+        res = adapter.send_manual_velocity(
+            req.linear_x,
+            req.angular_z,
+            operator_id=op_id,
+            seq=getattr(req, "seq", 0) or 0,
+            hold_id=getattr(req, "hold_id", "") or "",
+            is_admin=(current_user.role == UserRole.ADMIN),
+        )
+        if not res.get("success"):
+            code = str(res.get("code") or "")
+            msg = res.get("message") or "Không thể gửi lệnh điều khiển tay."
+            if code in ("FORBIDDEN_ADMIN_REQUIRED", "UNSUPPORTED"):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
+            if code in ("BUSY", "LOCKED_BY_OTHER"):
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=msg)
+            if code == "WS_DISCONNECTED":
+                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=msg)
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=msg)
+        return {"success": True}
     res = adapter.send_manual_velocity(
         req.linear_x,
         req.angular_z,

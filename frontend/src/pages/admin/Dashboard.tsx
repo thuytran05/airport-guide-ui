@@ -32,6 +32,7 @@ export default function AdminDashboard() {
 
   const [isSwitchingMode, setIsSwitchingMode] = useState(false);
   const [controlMsg, setControlMsg] = useState<string | null>(null);
+  const [dpadRejectMsg, setDpadRejectMsg] = useState<string | null>(null);
   const [mapMode, setMapMode] = useState<MapBackgroundMode>('ros');
 
   const escort = status.escort;
@@ -231,10 +232,49 @@ export default function AdminDashboard() {
 
   // Phân quyền lái tay trực tiếp (Direct Press-and-Hold)
   const canDrive = Boolean(
-    status.canManualControl ??
-    (!isNavTripActive && status.isConnected && !status.isDataStale && hasConsumer && !isOccupiedByOther)
+    isBackendConnected &&
+    status.isConnected &&
+    (!isEscort || escort?.ws_connected) &&
+    (status.canManualControl ??
+      (!isNavTripActive && !status.isDataStale && hasConsumer && !isOccupiedByOther))
   );
   const manualLockReason = status.manualLockReason || (!hasConsumer ? 'Đường lệnh ROS (/cmd_vel) chưa có consumer tiếp nhận' : null);
+
+  const dpadStatusText = useMemo(() => {
+    if (dpadRejectMsg) return dpadRejectMsg;
+    if (canDrive) return 'Nhấn giữ để lái, nhả để dừng';
+    if (!isBackendConnected || !status.isConnected || (isEscort && !escort?.ws_connected)) {
+      return 'Robot chưa kết nối';
+    }
+    if (status.navigationState === 'CANCELING') return 'Đang hủy chuyến';
+    if (
+      status.navigationState === 'NAVIGATING' ||
+      status.navigationState === 'PAUSING' ||
+      status.navigationState === 'PAUSED'
+    ) {
+      return 'Đang dẫn khách';
+    }
+    if (
+      status.navigationState === 'PENDING' ||
+      status.navigationState === 'ACCEPTED' ||
+      (isEscort && escort?.tracking?.state === 'LOCKED_WAIT_DESTINATION')
+    ) {
+      return 'Đang chờ khách';
+    }
+    if (isOccupiedByOther) return 'Admin khác đang lái';
+    return manualLockReason || 'Đang khóa điều khiển tay';
+  }, [
+    dpadRejectMsg,
+    canDrive,
+    isBackendConnected,
+    status.isConnected,
+    isEscort,
+    escort?.ws_connected,
+    escort?.tracking?.state,
+    status.navigationState,
+    isOccupiedByOther,
+    manualLockReason,
+  ]);
 
   // Đánh giá trạng thái sẵn sàng dẫn đường & phân tích lý do nếu bị khóa
   // Tách sức khỏe hệ thống thật (Gateway, AMCL, Bản đồ, Nav2) khỏi điều kiện nhấn giữ nút lái MANUAL tạm thời
@@ -358,17 +398,24 @@ export default function AdminDashboard() {
     stopDriveRef.current = stopDrive;
   }, [stopDrive]);
 
-  // Ngắt hold ngay lập tức khi mất kết nối backend hoặc dữ liệu telemetry stale
+  // Ngắt hold ngay lập tức khi mất kết nối backend, dữ liệu stale, hoặc bảng bị khóa
   useEffect(() => {
-    if (!isBackendConnected || status.isDataStale || !status.isConnected) {
+    if (!isBackendConnected || status.isDataStale || !status.isConnected || !canDrive) {
       if (activeHoldIdRef.current) {
         stopDriveRef.current();
       }
     }
-  }, [isBackendConnected, status.isDataStale, status.isConnected]);
+  }, [isBackendConnected, status.isDataStale, status.isConnected, canDrive]);
+
+  useEffect(() => {
+    if (canDrive) {
+      setDpadRejectMsg(null);
+    }
+  }, [canDrive]);
 
   const startDrive = (lin: number, ang: number) => {
     if (!canDrive) return;
+    setDpadRejectMsg(null);
     if (driveTimerRef.current) {
       clearInterval(driveTimerRef.current);
       driveTimerRef.current = null;
@@ -388,9 +435,10 @@ export default function AdminDashboard() {
     // Gửi ngay lập tức tick đầu tiên (Backend tự động chuyển tạm sang MANUAL)
     isVelocityInFlightRef.current = true;
     sendManualVelocity(lin, ang, 1, holdId, abortController.signal)
-      .then((ok) => {
+      .then((res) => {
         if (activeHoldIdRef.current !== holdId) return;
-        if (!ok) {
+        if (!res.ok) {
+          if (res.message) setDpadRejectMsg(res.message);
           stopDriveRef.current();
         }
       })
@@ -411,7 +459,7 @@ export default function AdminDashboard() {
       const currentSeq = holdSeqRef.current;
       isVelocityInFlightRef.current = true;
       try {
-        const ok = await sendManualVelocity(
+        const res = await sendManualVelocity(
           activeVelRef.current.lin,
           activeVelRef.current.ang,
           currentSeq,
@@ -420,7 +468,8 @@ export default function AdminDashboard() {
         );
         // Bỏ qua kết quả nếu holdId đã kết thúc hoặc chuyển sang hold khác
         if (activeHoldIdRef.current !== holdId) return;
-        if (!ok) {
+        if (!res.ok) {
+          if (res.message) setDpadRejectMsg(res.message);
           stopDriveRef.current();
         }
       } finally {
@@ -894,12 +943,6 @@ export default function AdminDashboard() {
 
             {controlMsg && <div className={styles.mapBannerError}>{controlMsg}</div>}
 
-            {isEscort && (
-              <div className={styles.mapBannerWarn}>
-                🛡️ Chế độ <strong>Escort</strong> đang bật: Điều khiển tay bị khóa hoàn toàn (an toàn do hệ thống <code>ws</code> quản lý).
-              </div>
-            )}
-
             {!isEscort && isOccupiedByOther && (
               <div className={styles.mapBannerWarn}>
                 🔒 Quyền điều khiển tay đang thuộc về một phiên Admin khác. Bạn có thể theo dõi hoặc bấm nút &ldquo;Dừng&rdquo; trên bàn điều khiển để dừng khẩn cấp an toàn.
@@ -932,14 +975,13 @@ export default function AdminDashboard() {
                 }}
               />
 
-              {/* D-pad 5 nút phủ góc dưới phải bản đồ (ẩn trong chế độ Escort) */}
-              {!isEscort && (
+              {/* D-pad 5 nút phủ góc dưới phải bản đồ (Admin luôn thấy, kể cả ở profile escort) */}
               <div
                 className={`${styles.dpadOverlay} ${!canDrive ? styles.dpadDisabled : ''}`}
                 title={
                   !canDrive
-                    ? (manualLockReason || 'Không thể điều khiển tay lúc này')
-                    : 'Bàn điều khiển tay 5 nút (Nhấn giữ để di chuyển, nhả để dừng)'
+                    ? dpadStatusText
+                    : 'Bàn điều khiển tay 5 nút (Nhấn giữ để lái, nhả để dừng)'
                 }
               >
                 <div className={styles.dpadRow}>
@@ -962,9 +1004,10 @@ export default function AdminDashboard() {
                       } catch {}
                       stopDrive();
                     }}
+                    onLostPointerCapture={() => stopDrive()}
                     onContextMenu={(e) => e.preventDefault()}
                     disabled={!canDrive}
-                    title={!canDrive ? (manualLockReason || 'Không thể điều khiển tay') : 'Tiến thẳng (0.25 m/s)'}
+                    title={!canDrive ? dpadStatusText : 'Tiến thẳng (0.25 m/s)'}
                     aria-label="Tiến thẳng"
                   >
                     ▲
@@ -990,9 +1033,10 @@ export default function AdminDashboard() {
                       } catch {}
                       stopDrive();
                     }}
+                    onLostPointerCapture={() => stopDrive()}
                     onContextMenu={(e) => e.preventDefault()}
                     disabled={!canDrive}
-                    title={!canDrive ? (manualLockReason || 'Không thể điều khiển tay') : 'Quay trái (0.4 rad/s)'}
+                    title={!canDrive ? dpadStatusText : 'Quay trái (0.4 rad/s)'}
                     aria-label="Quay trái"
                   >
                     ◀
@@ -1000,6 +1044,7 @@ export default function AdminDashboard() {
                   <button
                     type="button"
                     className={`${styles.dpadBtn} ${styles.stopBtn}`}
+                    disabled={!canDrive && !isDrivingNow}
                     onClick={() => {
                       if (driveTimerRef.current) {
                         clearInterval(driveTimerRef.current);
@@ -1012,9 +1057,11 @@ export default function AdminDashboard() {
                       isVelocityInFlightRef.current = false;
                       activeHoldIdRef.current = null;
                       activeVelRef.current = { lin: 0, ang: 0 };
-                      sendManualVelocity(0, 0, 0, undefined);
+                      if (canDrive || isDrivingNow) {
+                        sendManualVelocity(0, 0, 0, undefined);
+                      }
                     }}
-                    title="Dừng robot ngay lập tức (Emergency Stop)"
+                    title={!canDrive && !isDrivingNow ? dpadStatusText : 'Dừng lệnh lái tay ngay lập tức'}
                     aria-label="Dừng di chuyển"
                   >
                     Dừng
@@ -1038,9 +1085,10 @@ export default function AdminDashboard() {
                       } catch {}
                       stopDrive();
                     }}
+                    onLostPointerCapture={() => stopDrive()}
                     onContextMenu={(e) => e.preventDefault()}
                     disabled={!canDrive}
-                    title={!canDrive ? (manualLockReason || 'Không thể điều khiển tay') : 'Quay phải (-0.4 rad/s)'}
+                    title={!canDrive ? dpadStatusText : 'Quay phải (-0.4 rad/s)'}
                     aria-label="Quay phải"
                   >
                     ▶
@@ -1066,16 +1114,16 @@ export default function AdminDashboard() {
                       } catch {}
                       stopDrive();
                     }}
+                    onLostPointerCapture={() => stopDrive()}
                     onContextMenu={(e) => e.preventDefault()}
                     disabled={!canDrive}
-                    title={!canDrive ? (manualLockReason || 'Không thể điều khiển tay') : 'Lùi lại (-0.2 m/s)'}
+                    title={!canDrive ? dpadStatusText : 'Lùi lại (-0.2 m/s)'}
                     aria-label="Lùi lại"
                   >
                     ▼
                   </button>
                 </div>
               </div>
-              )}
             </div>
           </div>
 
@@ -1397,14 +1445,19 @@ export default function AdminDashboard() {
                 )}
               </div>
             </div>
-            {isEscort && !escort?.admin_write_enabled && (
-              <div className={styles.feedbackMsg} style={{ marginBottom: '10px' }}>
-                🔒 Catalog hiện đang ở chế độ chỉ đọc (<code>places.json</code>); không thể ghi từ web.
+            {isEscort && (!escort?.ws_connected || (!escort?.map_id && escort?.revision == null)) && (
+              <div className={styles.errorText} style={{ marginBottom: '10px' }}>
+                ⚠️ Chưa nhận danh mục từ robot
               </div>
             )}
-            {isEscort && escort?.admin_write_enabled && (!escort?.ws_connected || escort?.catalog_stale) && (
+            {isEscort && escort?.ws_connected && (escort?.map_id || escort?.revision != null) && !escort?.admin_write_enabled && (
+              <div className={styles.feedbackMsg} style={{ marginBottom: '10px' }}>
+                🔒 Danh mục chỉ đọc (<code>places.json</code>); không thể ghi từ web.
+              </div>
+            )}
+            {isEscort && escort?.admin_write_enabled && escort?.ws_connected && escort?.catalog_stale && (
               <div className={styles.errorText} style={{ marginBottom: '10px' }}>
-                ⚠️ Mất kết nối tới hệ thống điều phối ws; tạm khóa thao tác lưu điểm đến.
+                ⚠️ Danh mục từ ws đang cũ; tạm khóa thao tác lưu điểm đến.
               </div>
             )}
             {(isEditingStale || hasConflictError) && (

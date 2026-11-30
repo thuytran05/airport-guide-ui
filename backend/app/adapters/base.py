@@ -1,6 +1,54 @@
 from abc import ABC, abstractmethod
 from typing import Dict, Any, List, Optional, Tuple
 
+
+def compute_manual_control_access(
+    st: Dict[str, Any],
+    is_admin: bool,
+    is_manual_controller: bool,
+) -> Tuple[bool, Optional[str]]:
+    """Tính quyền điều khiển tay và lý do khóa nhất quán cho cả REST API và WebSocket."""
+    escort_info = st.get("escort")
+    is_escort = bool(isinstance(escort_info, dict) and escort_info.get("enabled"))
+    current_manual_op = st.get("manual_operator_id")
+
+    if is_escort:
+        nav_st = st.get("navigation_state")
+        trk_state = ((escort_info.get("tracking") or {}).get("state") or "") if isinstance(escort_info, dict) else ""
+        supported_actions = (escort_info.get("supported_actions") or []) if isinstance(escort_info, dict) else []
+        escort_manual_supported = any(a in supported_actions for a in ("manual_control", "teleop", "manual_velocity"))
+        if not is_admin:
+            return False, "Yêu cầu quyền Admin"
+        if not st.get("is_connected", False) or not (escort_info and escort_info.get("ws_connected")):
+            return False, "Robot chưa kết nối"
+        if nav_st == "CANCELING":
+            return False, "Đang hủy chuyến"
+        if nav_st in ("NAVIGATING", "PAUSING", "PAUSED"):
+            return False, "Đang dẫn khách"
+        if nav_st in ("PENDING", "ACCEPTED") or trk_state == "LOCKED_WAIT_DESTINATION":
+            return False, "Đang chờ khách"
+        if not escort_manual_supported:
+            return False, "Hệ thống ws chưa hỗ trợ điều khiển tay"
+        if current_manual_op and not is_manual_controller:
+            return False, "Admin khác đang lái"
+        return True, None
+
+    if not is_admin:
+        return False, "Yêu cầu quyền Admin"
+    if st.get("navigation_state") in ("PENDING", "ACCEPTED", "NAVIGATING", "PAUSING", "PAUSED", "CANCELING") or st.get("has_goal"):
+        return False, f"Đang có chuyến dẫn đường ({st.get('navigation_state')})"
+    if st.get("external_goal_active", False):
+        return False, "Nav2 đang có mục tiêu điều hướng từ nguồn ngoài (RViz)"
+    if not st.get("is_connected", False):
+        return False, "Robot chưa kết nối"
+    if st.get("is_data_stale", False):
+        return False, "Dữ liệu định vị bị trễ (stale)"
+    if not st.get("manual_consumer_available", False):
+        return False, "Đường lệnh điều khiển tay ROS chưa có consumer tiếp nhận"
+    if current_manual_op and not is_manual_controller:
+        return False, "Quyền điều khiển đang thuộc về một phiên Admin khác"
+    return True, None
+
 class BaseRobotAdapter(ABC):
     @abstractmethod
     def get_status(self) -> Dict[str, Any]:
