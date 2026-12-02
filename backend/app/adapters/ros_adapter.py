@@ -1435,8 +1435,14 @@ class RosRobotAdapter(BaseRobotAdapter):
             if self._navigation_state not in ("ACCEPTED", "NAVIGATING"):
                 return
 
-            # 3. Chốt chặn quyền sở hữu: Phải sở hữu goal handle tích cực từ backend
-            if not getattr(self, "_current_goal_handle", None):
+            # 3. Chốt chặn quyền sở hữu:
+            # - Ở chế độ thường: backend phải sở hữu goal handle tích cực.
+            # - Ở chế độ escort: ws (nav_command_node) sở hữu goal handle, kiểm tra active_mission đang chạy.
+            is_escort = getattr(self, "_escort_mode", False)
+            if is_escort:
+                if not getattr(self, "_escort_active_mission", None):
+                    return
+            elif not getattr(self, "_current_goal_handle", None):
                 logger.debug("Bỏ qua nav_msgs/Path: backend không sở hữu goal handle tích cực")
                 return
 
@@ -1446,6 +1452,13 @@ class RosRobotAdapter(BaseRobotAdapter):
 
             # 4. Chốt chặn dung sai endpoint: Điểm cuối của Path phải khớp mục tiêu chuyến đi (dung sai 2.0m)
             target = getattr(self, "_current_target_pose", None)
+            if target is None and is_escort and getattr(self, "_escort_active_mission", None):
+                dest_id = self._escort_active_mission.get("destination_id")
+                dest = next((d for d in self._destinations if d.get("id") == dest_id), None)
+                if dest:
+                    pos = (dest.get("pose") or {}).get("position") or {}
+                    if "x" in pos and "y" in pos:
+                        target = {"x": float(pos["x"]), "y": float(pos["y"])}
             if target is not None:
                 last_pos = poses[-1].pose.position
                 endpoint_dist = math.hypot(float(last_pos.x) - target["x"], float(last_pos.y) - target["y"])

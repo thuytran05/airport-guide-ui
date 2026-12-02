@@ -170,7 +170,11 @@ export const MapView: React.FC<MapViewProps> = ({
   const mapHeight = activeMap?.metadata.height || 384;
 
   const isPassengerMode = backgroundMode === 'passenger';
-  const hasValidatedPassengerMapping = Boolean(activeMap && !status.escort?.enabled);
+  const hasValidatedPassengerMapping = Boolean(
+    activeMap &&
+    activeMap.metadata.width === 384 &&
+    activeMap.metadata.height === 384
+  );
   const svgWidth = isPassengerMode && !hasValidatedPassengerMapping ? 384 : mapWidth;
   const svgHeight = isPassengerMode && !hasValidatedPassengerMapping ? 384 : mapHeight;
 

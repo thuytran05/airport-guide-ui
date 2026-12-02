@@ -831,3 +831,41 @@ def test_escort_manual_dpad_contract_and_lock_reasons(monkeypatch):
         app.dependency_overrides.pop(get_robot_adapter, None)
 
 
+def test_escort_path_accepted_during_active_mission(monkeypatch):
+    monkeypatch.setenv("ROBOT_PROFILE", "escort")
+    ad = _create_isolated_escort_adapter()
+    ad._on_escort_places_catalog(DummyStringMsg(json.dumps({
+        "places": [{"id": "checkin", "name": "Quầy", "x": -1.0, "y": -1.8, "yaw": 0.0, "enabled": True}],
+        "categories": [],
+    })))
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+        "mission_state": "NAVIGATING",
+        "active_mission": {"mission_id": "m1", "destination_id": "checkin", "destination_name": "Quầy", "status": "NAVIGATING"},
+    })))
+
+    class DummyPos:
+        def __init__(self, x, y):
+            self.x = x
+            self.y = y
+
+    class DummyPose:
+        def __init__(self, x, y):
+            self.position = DummyPos(x, y)
+
+    class DummyPoseStamped:
+        def __init__(self, x, y):
+            self.pose = DummyPose(x, y)
+
+    class DummyHeader:
+        frame_id = "map"
+
+    class DummyPath:
+        header = DummyHeader()
+        poses = [DummyPoseStamped(-1.0, -0.5), DummyPoseStamped(-1.0, -1.8)]
+
+    ad._on_path(DummyPath())
+    p = ad.get_path()
+    assert p is not None and len(p) == 2
+    assert p[-1] == {"x": -1.0, "y": -1.8}
+
+
