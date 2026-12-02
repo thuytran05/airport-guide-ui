@@ -869,3 +869,77 @@ def test_escort_path_accepted_during_active_mission(monkeypatch):
     assert p[-1] == {"x": -1.0, "y": -1.8}
 
 
+def test_escort_readiness_states_and_navigating_locked(monkeypatch):
+    monkeypatch.setenv("ROBOT_PROFILE", "escort")
+    ad = _create_isolated_escort_adapter()
+    ad._map_version = "1-abcd"
+    ad._map_png = b"png"
+    ad._on_escort_places_catalog(DummyStringMsg(json.dumps({
+        "places": [{"id": "gate_15", "name": "cổng 15", "x": 0.0, "y": -0.6, "yaw": 0.0, "enabled": True}],
+        "categories": [],
+    })))
+
+    # 1. IDLE + locked=False -> hướng dẫn giơ tay
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({"mission_state": "IDLE"})))
+    ad._on_escort_tracking_session(DummyStringMsg(json.dumps({
+        "state": "IDLE", "locked": False, "obs_fresh": False, "session_id": "",
+    })))
+    r_idle = ad.get_readiness()
+    assert r_idle["ready"] is False
+    assert "Chưa khóa hành khách" in r_idle["reason"]
+
+    # 2. LOCKED_WAIT_DESTINATION + locked=True + obs_fresh=True -> sẵn sàng
+    ad._on_escort_tracking_session(DummyStringMsg(json.dumps({
+        "state": "LOCKED_WAIT_DESTINATION", "locked": True, "obs_fresh": True, "session_id": "s1",
+    })))
+    r_ready = ad.get_readiness()
+    assert r_ready["ready"] is True
+
+    # 3. NAVIGATING + locked=True -> banner "Đang dẫn khách", không báo "Chưa khóa hành khách"
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({
+        "mission_state": "NAVIGATING",
+        "active_mission": {"mission_id": "m1", "destination_id": "gate_15", "destination_name": "cổng 15"},
+    })))
+    ad._on_escort_tracking_session(DummyStringMsg(json.dumps({
+        "state": "NAVIGATING", "locked": True, "obs_fresh": True, "session_id": "s1",
+    })))
+    r_nav = ad.get_readiness()
+    assert r_nav["ready"] is False
+    assert r_nav["reason"] == "Đang dẫn khách"
+    assert not any("Chưa khóa hành khách" in x for x in r_nav["reasons"])
+
+    # 4. WAITING_FOR_PASSENGER -> hiển thị trạng thái chờ
+    ad._on_escort_tracking_session(DummyStringMsg(json.dumps({
+        "state": "WAITING_FOR_PASSENGER", "locked": True, "obs_fresh": False, "session_id": "s1",
+    })))
+    r_wait = ad.get_readiness()
+    assert r_wait["ready"] is False
+    assert "WAITING_FOR_PASSENGER" in r_wait["reason"]
+    assert not any("Chưa khóa hành khách" in x for x in r_wait["reasons"])
+
+    # 5. ABORTING -> hiển thị trạng thái hủy
+    ad._on_escort_tracking_session(DummyStringMsg(json.dumps({
+        "state": "ABORTING", "locked": False, "obs_fresh": False, "session_id": "s1",
+    })))
+    r_abort = ad.get_readiness()
+    assert r_abort["ready"] is False
+    assert "ABORTING" in r_abort["reason"]
+    assert not any("Chưa khóa hành khách" in x for x in r_abort["reasons"])
+
+    # 6. Mất heartbeat tracking -> báo mất tín hiệu
+    ad._escort_last_tracking_mono = 0.0
+    r_stale = ad.get_readiness()
+    assert r_stale["ready"] is False
+    assert "Mất tín hiệu" in r_stale["reason"]
+
+    # 7. Hết chuyến -> cập nhật theo snapshot mới
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({"mission_state": "IDLE"})))
+    ad._on_escort_tracking_session(DummyStringMsg(json.dumps({
+        "state": "IDLE", "locked": False, "obs_fresh": True, "session_id": "",
+    })))
+    r_after = ad.get_readiness()
+    assert r_after["ready"] is False
+    assert "Chưa khóa hành khách" in r_after["reason"]
+
+
+

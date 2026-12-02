@@ -1658,9 +1658,26 @@ class RosRobotAdapter(BaseRobotAdapter):
                 reasons.append("Chưa nhận được bản đồ OccupancyGrid từ ROS (/map).")
             if tracking_stale:
                 reasons.append("Mất tín hiệu từ hệ thống theo dõi hành khách (/tracking/session_state).")
-            elif not self._escort_tracking.get("locked") or self._escort_tracking.get("state") != "LOCKED_WAIT_DESTINATION":
-                reasons.append("Chưa khóa hành khách (hãy giơ tay trước camera để bắt đầu).")
-            if self._escort_mission_state != "IDLE":
+            else:
+                tracking_state = str(self._escort_tracking.get("state") or "IDLE").upper()
+                is_locked = bool(self._escort_tracking.get("locked"))
+                if is_locked and tracking_state == "NAVIGATING":
+                    reasons.append("Đang dẫn khách")
+                elif tracking_state == "WAITING_FOR_PASSENGER":
+                    reasons.append("Đang chờ hành khách vào lại vùng theo dõi (WAITING_FOR_PASSENGER).")
+                elif tracking_state == "ABORTING":
+                    reasons.append("Đang hủy chuyến đi hiện tại (ABORTING).")
+                elif not is_locked or tracking_state != "LOCKED_WAIT_DESTINATION":
+                    reasons.append("Chưa khóa hành khách (hãy giơ tay trước camera để bắt đầu).")
+                elif not self._escort_tracking.get("obs_fresh", False):
+                    reasons.append("Quan sát hành khách chưa mới (chưa sẵn sàng khởi hành).")
+
+            if self._escort_mission_state != "IDLE" and not (
+                not tracking_stale
+                and bool(self._escort_tracking.get("locked"))
+                and str(self._escort_tracking.get("state") or "").upper() == "NAVIGATING"
+                and self._escort_mission_state == "NAVIGATING"
+            ):
                 reasons.append(f"Hệ thống đang bận thực hiện chuyến đi ({self._escort_mission_state}).")
             return {
                 "ready": len(reasons) == 0,
