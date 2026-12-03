@@ -482,6 +482,39 @@ profiles:
           durability: "volatile"
           depth: 10
         description: "Kết quả xử lý lệnh điều khiển tay từ ws"
+      escort_stt_listen_request:
+        name: "/voice/stt_listen_request"
+        type: "std_msgs/msg/String"
+        direction: "publish"
+        enabled: true
+        required: false
+        qos:
+          reliability: "reliable"
+          durability: "volatile"
+          depth: 10
+        description: "Yêu cầu kích hoạt một lượt nghe micro ThinkPad từ Web Gateway"
+      escort_stt_listen_result:
+        name: "/voice/stt_listen_result"
+        type: "std_msgs/msg/String"
+        direction: "subscribe"
+        enabled: true
+        required: false
+        qos:
+          reliability: "reliable"
+          durability: "volatile"
+          depth: 10
+        description: "Kết quả lượt nghe micro ThinkPad từ stt_node"
+      escort_voice_say:
+        name: "/voice/say"
+        type: "std_msgs/msg/String"
+        direction: "subscribe"
+        enabled: true
+        required: false
+        qos:
+          reliability: "reliable"
+          durability: "volatile"
+          depth: 10
+        description: "Phản hồi lời nói từ intent_node / nav_command_node"
     services:
       voice_start:
         enabled: false

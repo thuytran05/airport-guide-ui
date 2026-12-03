@@ -942,4 +942,100 @@ def test_escort_readiness_states_and_navigating_locked(monkeypatch):
     assert "Chưa khóa hành khách" in r_after["reason"]
 
 
+def test_escort_stt_listen_contract_and_guards(monkeypatch):
+    monkeypatch.setenv("ROBOT_PROFILE", "escort")
+    ad = _create_isolated_escort_adapter()
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({"mission_state": "IDLE"})))
+
+    class DummySttPub:
+        def __init__(self, sub_count=1):
+            self.published = []
+            self._sub_count = sub_count
+
+        def get_subscription_count(self):
+            return self._sub_count
+
+        def publish(self, msg):
+            self.published.append(json.loads(msg.data))
+
+    pub_stt = DummySttPub(sub_count=1)
+    ad._pub_escort_stt_listen_request = pub_stt
+
+    app.dependency_overrides[get_robot_adapter] = lambda: ad
+    try:
+        client = TestClient(app)
+        pax1 = client.post("/api/auth/session").json()
+        pax2 = client.post("/api/auth/session").json()
+        pax1_hdr = {"Authorization": f"Bearer {pax1['session_token']}"}
+        pax2_hdr = {"Authorization": f"Bearer {pax2['session_token']}"}
+
+        # 1. Passenger 1 bấm mic -> phát /voice/stt_listen_request với client_request_id mới
+        r1 = client.post("/api/robot/voice/start", json={"client_request_id": "stt-req-1"}, headers=pax1_hdr)
+        assert r1.status_code == 200
+        assert r1.json()["client_request_id"] == "stt-req-1"
+        assert len(pub_stt.published) == 1
+        assert pub_stt.published[0]["action"] == "start"
+        assert pub_stt.published[0]["client_request_id"] == "stt-req-1"
+
+        # 2. Tab khác / Passenger 2 bấm khi đang LISTENING -> 409 MIC_BUSY, không phát thêm request
+        r2 = client.post("/api/robot/voice/start", json={"client_request_id": "stt-req-2"}, headers=pax2_hdr)
+        assert r2.status_code == 409
+        assert len(pub_stt.published) == 1
+
+        # 3. Nhận LISTENING rồi nhận DUPLICATE_REQUEST cùng ID -> vẫn tiếp tục chờ lượt gốc
+        ad._on_escort_stt_listen_result(DummyStringMsg(json.dumps({
+            "client_request_id": "stt-req-1", "ok": True, "status": "LISTENING", "transcript": "", "published_to_voice_text": False,
+        })))
+        ad._on_escort_stt_listen_result(DummyStringMsg(json.dumps({
+            "client_request_id": "stt-req-1", "ok": False, "status": "DUPLICATE_REQUEST", "message": "Trùng ID",
+        })))
+        st_wait = client.get("/api/robot/status", headers=pax1_hdr).json()
+        assert st_wait["voice_state"] == "LISTENING"
+        assert st_wait["escort"]["stt_listen"]["active"] is True
+
+        # 4. Passenger 2 không thể hủy lượt nghe của Passenger 1
+        r_cancel_p2 = client.post("/api/robot/voice/cancel", json={}, headers=pax2_hdr)
+        assert r_cancel_p2.status_code == 400
+        assert len(pub_stt.published) == 1
+
+        # 5. Nhận COMPLETED với published_to_voice_text=True -> chỉ hiển thị transcript, không gửi /voice/ui_request lần 2
+        ad._on_escort_stt_listen_result(DummyStringMsg(json.dumps({
+            "client_request_id": "stt-req-1",
+            "ok": True,
+            "status": "COMPLETED",
+            "transcript": "cổng trái",
+            "published_to_voice_text": True,
+        })))
+        ad._on_escort_voice_say(DummyStringMsg("Đang dẫn đường tới cổng trái."))
+
+        assert len(ad._pub_escort_ui_request.published) == 0
+        st_p1 = client.get("/api/robot/status", headers=pax1_hdr).json()
+        assert st_p1["voice_state"] == "IDLE"
+        assert st_p1["voice_transcript"] == "cổng trái"
+        assert st_p1["voice_response"] == "Đang dẫn đường tới cổng trái."
+
+        # Passenger 2 không thấy transcript riêng tư của Passenger 1
+        st_p2 = client.get("/api/robot/status", headers=pax2_hdr).json()
+        assert st_p2["voice_transcript"] is None
+
+        # 6. Lượt mới gặp SILENCE_TIMEOUT -> báo lỗi rõ ràng và cho phép thử lại + hủy đúng ID
+        r3 = client.post("/api/robot/voice/start", json={"client_request_id": "stt-req-3"}, headers=pax1_hdr)
+        assert r3.status_code == 200
+        ad._on_escort_stt_listen_result(DummyStringMsg(json.dumps({
+            "client_request_id": "stt-req-3", "ok": False, "status": "SILENCE_TIMEOUT", "message": "Im lặng quá hạn.",
+        })))
+        st_err = client.get("/api/robot/status", headers=pax1_hdr).json()
+        assert st_err["voice_state"] == "ERROR"
+        assert "Im lặng" in st_err["escort"]["stt_listen"]["error"]
+
+        # Thử lại sau lỗi & hủy bằng đúng client_request_id của phiên
+        r4 = client.post("/api/robot/voice/start", json={"client_request_id": "stt-req-4"}, headers=pax1_hdr)
+        assert r4.status_code == 200
+        r_cancel_p1 = client.post("/api/robot/voice/cancel", json={}, headers=pax1_hdr)
+        assert r_cancel_p1.status_code == 200
+        assert pub_stt.published[-1] == {"client_request_id": "stt-req-4", "action": "cancel"}
+    finally:
+        app.dependency_overrides.pop(get_robot_adapter, None)
+
+
 

@@ -1,7 +1,7 @@
 from typing import List, Dict, Any, Optional
 import time
 import anyio
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 from ..auth.models import User, UserRole
 from ..auth.dependencies import get_current_user, require_role
@@ -22,6 +22,10 @@ class VoiceTextNluRequest(BaseModel):
 class VoiceConfirmRequest(BaseModel):
     proposal_id: str
     destination_id: Optional[str] = None
+
+class VoiceListenRequest(BaseModel):
+    client_request_id: Optional[str] = None
+    timeout_sec: float = 10.0
 
 class DestinationUpsertRequest(BaseModel):
     id: str
@@ -86,6 +90,13 @@ async def get_robot_status(
     if not can_see_voice:
         st["voice_transcript"] = None
         st["voice_response"] = None
+        if isinstance(st.get("escort"), dict) and isinstance(st["escort"].get("stt_listen"), dict):
+            stt = dict(st["escort"]["stt_listen"])
+            if isinstance(stt.get("last_result"), dict):
+                lr = dict(stt["last_result"])
+                lr["transcript"] = ""
+                stt["last_result"] = lr
+            st["escort"] = {**st["escort"], "stt_listen": stt}
 
     # Phân quyền điều khiển tay theo client
     current_manual_op = st.get("manual_operator_id")
@@ -330,17 +341,44 @@ async def send_voice_text(
 
 @router.post("/voice/start")
 async def start_voice_session(
+    req: Optional[VoiceListenRequest] = Body(default=None),
     current_user: User = Depends(get_current_user),
     adapter: BaseRobotAdapter = Depends(get_robot_adapter)
 ):
     """
-    Kích hoạt microphone trên phần cứng robot thông qua ROS Service Trigger /airport/voice/start.
-    Web không tự thu âm, chỉ yêu cầu ROS bắt đầu phiên tương tác gắn với phiên hành khách hiện tại.
-    Chạy qua anyio worker thread để không chặn event loop asyncio của FastAPI / WebSocket.
+    Kích hoạt microphone trên phần cứng robot:
+    - Chế độ Escort: phát /voice/stt_listen_request tới stt_node trên ThinkPad.
+    - Chế độ thường: gọi ROS Service Trigger /airport/voice/start.
     """
-    import anyio
     requester_id = current_user.id
-    res = await anyio.to_thread.run_sync(adapter.start_voice_session, requester_id)
+    if getattr(adapter, "_escort_mode", False):
+        res = await anyio.to_thread.run_sync(
+            adapter.start_voice_session,
+            requester_id,
+            req.client_request_id if req else None,
+            req.timeout_sec if req else 10.0,
+        )
+    else:
+        res = await anyio.to_thread.run_sync(adapter.start_voice_session, requester_id)
+    if not res.get("success"):
+        code = status.HTTP_409_CONFLICT if res.get("code") == "MIC_BUSY" else status.HTTP_400_BAD_REQUEST
+        raise HTTPException(status_code=code, detail=res.get("message"))
+    return res
+
+@router.post("/voice/cancel")
+async def cancel_voice_session(
+    req: Optional[VoiceListenRequest] = Body(default=None),
+    current_user: User = Depends(get_current_user),
+    adapter: BaseRobotAdapter = Depends(get_robot_adapter)
+):
+    """Hủy lượt nghe hiện tại trên ThinkPad theo đúng client_request_id của phiên."""
+    if not hasattr(adapter, "cancel_voice_session"):
+        raise HTTPException(status_code=400, detail="Adapter hiện tại không hỗ trợ hủy lượt nghe.")
+    res = await anyio.to_thread.run_sync(
+        adapter.cancel_voice_session,
+        current_user.id,
+        req.client_request_id if req else None,
+    )
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("message"))
     return res

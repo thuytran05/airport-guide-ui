@@ -22,7 +22,8 @@ interface RobotContextType {
   cancelNavigation: () => Promise<{ success: boolean; message?: string }>;
   pauseNavigation: () => Promise<{ success: boolean; message?: string }>;
   resumeNavigation: () => Promise<{ success: boolean; message?: string }>;
-  startVoiceSession: () => Promise<{ success: boolean; message?: string }>;
+  startVoiceSession: () => Promise<{ success: boolean; message?: string; client_request_id?: string }>;
+  cancelVoiceSession: (clientRequestId?: string) => Promise<{ success: boolean; message?: string }>;
   confirmVoiceProposal: (proposalId: string, destinationId?: string) => Promise<{ success: boolean; message?: string }>;
   dismissVoiceProposal: () => Promise<{ success: boolean; message?: string }>;
   setManualControl: (enable: boolean) => Promise<{ success: boolean; message?: string }>;
@@ -413,9 +414,33 @@ export function RobotProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  const voiceStartInFlightRef = useRef(false);
+
   const startVoiceSession = async () => {
+    if (voiceStartInFlightRef.current) {
+      return { success: false, message: 'Đang gửi yêu cầu kích hoạt micro...' };
+    }
+    voiceStartInFlightRef.current = true;
+    const clientRequestId = `stt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     try {
-      const res = await apiClient.post<{ success: boolean; message?: string }>('/api/robot/voice/start');
+      const res = await apiClient.post<{ success: boolean; message?: string; client_request_id?: string }>(
+        '/api/robot/voice/start',
+        { client_request_id: clientRequestId }
+      );
+      return res;
+    } catch (err: any) {
+      return { success: false, message: err.message };
+    } finally {
+      voiceStartInFlightRef.current = false;
+    }
+  };
+
+  const cancelVoiceSession = async (clientRequestId?: string) => {
+    try {
+      const res = await apiClient.post<{ success: boolean; message?: string }>(
+        '/api/robot/voice/cancel',
+        clientRequestId ? { client_request_id: clientRequestId } : {}
+      );
       return res;
     } catch (err: any) {
       return { success: false, message: err.message };
@@ -553,6 +578,7 @@ export function RobotProvider({ children }: { children: ReactNode }) {
         pauseNavigation,
         resumeNavigation,
         startVoiceSession,
+        cancelVoiceSession,
         confirmVoiceProposal,
         dismissVoiceProposal,
         setManualControl,

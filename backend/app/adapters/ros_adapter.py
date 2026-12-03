@@ -478,6 +478,16 @@ class RosRobotAdapter(BaseRobotAdapter):
         self._escort_req_seq: int = 0
         self._escort_last_seen_terminal_id: str = ""
         self._pub_escort_ui_request = None
+        self._pub_escort_stt_listen_request = None
+        self._escort_stt_active: bool = False
+        self._escort_stt_req_id: Optional[str] = None
+        self._escort_stt_owner_id: str = ""
+        self._escort_stt_status: str = "IDLE"
+        self._escort_stt_error: Optional[str] = None
+        self._escort_stt_started_mono: float = 0.0
+        self._escort_stt_timeout_sec: float = 10.0
+        self._escort_stt_seq: int = 0
+        self._escort_stt_last_result: Optional[Dict[str, Any]] = None
         self._escort_owners_file: Optional[pathlib.Path] = (
             self._destinations_file.parent / "escort_owners.json"
             if hasattr(self, "_destinations_file") and self._destinations_file
@@ -535,6 +545,8 @@ class RosRobotAdapter(BaseRobotAdapter):
             ("escort_voice_feedback", self._on_escort_voice_feedback, "_sub_escort_feedback"),
             ("escort_places_admin_result", self._on_escort_places_admin_result, "_sub_escort_places_admin_result"),
             ("escort_manual_drive_result", self._on_escort_manual_drive_result, "_sub_escort_manual_drive_result"),
+            ("escort_stt_listen_result", self._on_escort_stt_listen_result, "_sub_escort_stt_listen_result"),
+            ("escort_voice_say", self._on_escort_voice_say, "_sub_escort_voice_say"),
         ]
         for key, cb, attr in sub_specs:
             cfg = self._cfg.get_topic(key)
@@ -561,6 +573,12 @@ class RosRobotAdapter(BaseRobotAdapter):
             qos = _build_qos(manual_drv_cfg.qos)
             self._pub_escort_manual_drive = self._node.create_publisher(String, manual_drv_cfg.name, qos)
             logger.info(f"Escort created publisher: {manual_drv_cfg.name}")
+
+        stt_req_cfg = self._cfg.get_topic("escort_stt_listen_request")
+        if stt_req_cfg and stt_req_cfg.enabled:
+            qos = _build_qos(stt_req_cfg.qos)
+            self._pub_escort_stt_listen_request = self._node.create_publisher(String, stt_req_cfg.name, qos)
+            logger.info(f"Escort created publisher: {stt_req_cfg.name}")
 
     def _on_escort_places_catalog(self, msg: String):
         try:
@@ -1026,6 +1044,96 @@ class RosRobotAdapter(BaseRobotAdapter):
                     "expires_at": int(time.time() * 1000) + 30000,
                     "confirmed": False,
                 }
+
+    def _on_escort_voice_say(self, msg: String):
+        text = str(getattr(msg, "data", "") or "").strip()
+        if not text:
+            return
+        with self._lock:
+            self._voice_response = text
+
+    def _on_escort_stt_listen_result(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except Exception as e:
+            logger.warning(f"Lỗi parse /voice/stt_listen_result: {e}")
+            return
+        if not isinstance(data, dict):
+            return
+
+        req_id = str(data.get("client_request_id") or "").strip()
+        status = str(data.get("status") or "").strip().upper()
+        ok = bool(data.get("ok", False))
+        transcript = str(data.get("transcript") or "").strip()
+        published = bool(data.get("published_to_voice_text", False))
+        message = str(data.get("message") or "").strip()
+
+        with self._lock:
+            active_id = str(self._escort_stt_req_id or "")
+            if active_id and req_id and req_id != active_id:
+                logger.info(f"Bỏ qua kết quả STT cũ/khác phiên ({req_id} != {active_id}, status={status}).")
+                return
+
+            self._escort_stt_last_result = {
+                "client_request_id": req_id,
+                "ok": ok,
+                "status": status,
+                "transcript": transcript,
+                "published_to_voice_text": published,
+                "message": message,
+                "backend": data.get("backend"),
+                "device": data.get("device"),
+                "timestamp": data.get("timestamp") or time.time(),
+            }
+
+            if status == "LISTENING":
+                self._escort_stt_active = True
+                self._escort_stt_status = "LISTENING"
+                self._voice_state = "LISTENING"
+                self._escort_stt_error = None
+                return
+
+            if status == "DUPLICATE_REQUEST":
+                # Nếu yêu cầu gốc cùng ID vẫn đang LISTENING, tiếp tục chờ kết quả lượt gốc
+                if self._escort_stt_active and req_id == active_id:
+                    logger.info(f"Nhận DUPLICATE_REQUEST cho lượt đang LISTENING ({req_id}), tiếp tục chờ.")
+                    return
+                self._escort_stt_active = False
+                self._escort_stt_status = status
+                self._voice_state = "ERROR"
+                self._escort_stt_error = message or "Yêu cầu trùng lặp."
+                return
+
+            if status == "COMPLETED":
+                self._escort_stt_active = False
+                self._escort_stt_status = "COMPLETED"
+                self._voice_state = "IDLE"
+                if transcript:
+                    self._voice_transcript = transcript
+                if not published and message:
+                    self._escort_stt_error = message
+                else:
+                    self._escort_stt_error = None
+                # Lưu ý: khi published_to_voice_text=True, ws (stt_node) đã đẩy câu vào /voice/text 1 lần,
+                # gateway chỉ hiển thị transcript và KHÔNG gửi lại /voice/text hay navigate lần hai.
+                return
+
+            # Các trạng thái kết thúc lỗi hoặc hủy
+            self._escort_stt_active = False
+            self._escort_stt_status = status or "ERROR"
+            if status in ("CANCELED", "CANCELED_NOOP"):
+                self._voice_state = "IDLE"
+                self._escort_stt_error = message or "Đã hủy lượt nghe hiện tại."
+            else:
+                self._voice_state = "ERROR"
+                fallback_msgs = {
+                    "SILENCE_TIMEOUT": "Hết thời gian chờ nói (im lặng quá hạn). Bấm micro để thử lại.",
+                    "NO_SPEECH": "Không nhận rõ giọng nói. Bấm micro để nói lại.",
+                    "MIC_DEVICE_ERROR": "Không mở được thiết bị micro trên ThinkPad.",
+                    "MIC_BUSY": "Micro ThinkPad đang bận ở lượt nghe khác.",
+                    "INVALID_REQUEST": "Yêu cầu kích hoạt micro không hợp lệ.",
+                }
+                self._escort_stt_error = message or fallback_msgs.get(status, f"Lỗi micro ({status}).")
 
     def _evaluate_escort_liveness_locked(self, now_mono: float) -> Tuple[bool, bool]:
         """
@@ -1598,6 +1706,12 @@ class RosRobotAdapter(BaseRobotAdapter):
                     result["distance_remaining"] = None
                     result["estimated_time_remaining"] = None
                     result["message"] = "Mất kết nối tới hệ thống điều phối ws."
+                if self._escort_stt_active and (time.monotonic() - self._escort_stt_started_mono) > (self._escort_stt_timeout_sec + 6.0):
+                    self._escort_stt_active = False
+                    self._escort_stt_status = "TIMEOUT"
+                    self._voice_state = "ERROR"
+                    self._escort_stt_error = "Quá thời gian chờ phản hồi từ micro ThinkPad."
+                result["voice_available"] = self._is_escort_voice_available_locked(ws_alive)
                 result["escort"] = {
                     "enabled": True,
                     "ws_connected": bool(ws_alive),
@@ -1616,6 +1730,14 @@ class RosRobotAdapter(BaseRobotAdapter):
                     "recent_requests": list(self._escort_recent_requests),
                     "last_feedback": dict(self._escort_last_feedback) if self._escort_last_feedback else None,
                     "tracking": dict(self._escort_tracking),
+                    "stt_listen": {
+                        "available": result["voice_available"],
+                        "active": bool(self._escort_stt_active),
+                        "status": self._escort_stt_status,
+                        "client_request_id": self._escort_stt_req_id,
+                        "error": self._escort_stt_error,
+                        "last_result": dict(self._escort_stt_last_result) if self._escort_stt_last_result else None,
+                    },
                 }
             else:
                 result["escort"] = None
@@ -2866,8 +2988,26 @@ class RosRobotAdapter(BaseRobotAdapter):
             except Exception as e:
                 logger.error(f"Lỗi trong _on_cancel_response: {e}")
 
+    def _is_escort_voice_available_locked(self, ws_alive: Optional[bool] = None) -> bool:
+        if ws_alive is None:
+            ws_alive, _ = self._evaluate_escort_liveness_locked(time.monotonic())
+        if not ws_alive:
+            return False
+        pub = getattr(self, "_pub_escort_stt_listen_request", None)
+        if pub is None:
+            return False
+        if hasattr(pub, "get_subscription_count"):
+            try:
+                return int(pub.get_subscription_count()) > 0
+            except Exception:
+                return False
+        return True
+
     def is_voice_available(self) -> bool:
-        """Kiểm tra xem ROS Service /airport/voice/start đã sẵn sàng hay chưa"""
+        """Kiểm tra xem micro ThinkPad (/voice/stt_listen_request hoặc /airport/voice/start) đã sẵn sàng hay chưa"""
+        if getattr(self, "_escort_mode", False):
+            with self._lock:
+                return self._is_escort_voice_available_locked()
         if not hasattr(self, "_cli_voice_start") or self._cli_voice_start is None:
             return False
         try:
@@ -2892,17 +3032,110 @@ class RosRobotAdapter(BaseRobotAdapter):
             self._voice_response = None
             self._voice_requester_id = ""
 
-    def start_voice_session(self, requester_id: str = "") -> Dict[str, Any]:
+    def _start_escort_stt_listen_locked(
+        self,
+        requester_id: str = "",
+        client_request_id: Optional[str] = None,
+        timeout_sec: float = 10.0,
+    ) -> Dict[str, Any]:
+        ws_alive, _ = self._evaluate_escort_liveness_locked(time.monotonic())
+        if not ws_alive:
+            return {"success": False, "code": "ROS_DISCONNECTED", "message": "Mất kết nối tới hệ thống ROS / ws."}
+        pub = getattr(self, "_pub_escort_stt_listen_request", None)
+        if pub is None:
+            return {"success": False, "code": "MIC_UNAVAILABLE", "message": "Kênh /voice/stt_listen_request chưa được khởi tạo."}
+        if hasattr(pub, "get_subscription_count") and int(pub.get_subscription_count()) <= 0:
+            return {"success": False, "code": "MIC_UNAVAILABLE", "message": "Node nhận dạng giọng nói (stt_node) chưa sẵn sàng."}
+
+        req_id_in = str(client_request_id or "").strip()
+        if self._escort_stt_active:
+            if req_id_in and req_id_in == self._escort_stt_req_id:
+                return {
+                    "success": True,
+                    "duplicate": True,
+                    "client_request_id": self._escort_stt_req_id,
+                    "status": self._escort_stt_status,
+                    "message": "Đang nghe lượt hiện tại...",
+                }
+            return {
+                "success": False,
+                "code": "MIC_BUSY",
+                "message": "Micro ThinkPad đang bận nghe lượt khác. Vui lòng đợi hoàn tất.",
+            }
+
+        self._escort_stt_seq += 1
+        req_id = req_id_in or f"stt-{int(time.time() * 1000)}-{self._escort_stt_seq}"
+        clamped_timeout = max(1.0, min(30.0, float(timeout_sec)))
+
+        self._escort_stt_req_id = req_id
+        self._escort_stt_owner_id = str(requester_id or "")
+        self._escort_stt_active = True
+        self._escort_stt_started_mono = time.monotonic()
+        self._escort_stt_timeout_sec = clamped_timeout
+        self._escort_stt_status = "LISTENING"
+        self._escort_stt_error = None
+        self._escort_stt_last_result = None
+        self._voice_state = "LISTENING"
+        self._voice_requester_id = str(requester_id or "")
+        self._voice_transcript = None
+        self._voice_response = None
+
+        payload = {
+            "client_request_id": req_id,
+            "action": "start",
+            "timeout_sec": clamped_timeout,
+        }
+        try:
+            pub.publish(String(data=json.dumps(payload, ensure_ascii=False)))
+        except Exception as e:
+            self._escort_stt_active = False
+            self._escort_stt_status = "ERROR"
+            self._voice_state = "ERROR"
+            self._escort_stt_error = f"Lỗi gửi yêu cầu nghe tới ROS: {e}"
+            return {"success": False, "code": "PUBLISH_ERROR", "message": self._escort_stt_error}
+
+        return {
+            "success": True,
+            "client_request_id": req_id,
+            "status": "LISTENING",
+            "message": "Đang mở micro ThinkPad. Mời bạn nói...",
+        }
+
+    def cancel_voice_session(self, requester_id: str = "", client_request_id: Optional[str] = None) -> Dict[str, Any]:
+        """Hủy lượt nghe hiện tại trên ThinkPad bằng đúng client_request_id của phiên."""
+        with self._lock:
+            if not getattr(self, "_escort_mode", False):
+                return {"success": False, "message": "Chế độ hiện tại không hỗ trợ hủy lượt nghe."}
+            if not self._escort_stt_active or not self._escort_stt_req_id:
+                return {"success": True, "status": "CANCELED_NOOP", "message": "Không có lượt nghe nào đang chạy."}
+            if requester_id and self._escort_stt_owner_id and requester_id != self._escort_stt_owner_id:
+                return {"success": False, "message": "Bạn không có quyền hủy lượt nghe của hành khách khác."}
+            req_id = str(client_request_id or "").strip() or str(self._escort_stt_req_id)
+            if req_id != self._escort_stt_req_id:
+                return {"success": False, "message": "client_request_id không khớp với lượt nghe hiện tại."}
+            pub = getattr(self, "_pub_escort_stt_listen_request", None)
+            if pub is None:
+                return {"success": False, "message": "Kênh /voice/stt_listen_request chưa sẵn sàng."}
+            payload = {
+                "client_request_id": self._escort_stt_req_id,
+                "action": "cancel",
+            }
+            pub.publish(String(data=json.dumps(payload, ensure_ascii=False)))
+            return {"success": True, "client_request_id": self._escort_stt_req_id, "message": "Đã gửi yêu cầu hủy lượt nghe."}
+
+    def start_voice_session(self, requester_id: str = "", client_request_id: Optional[str] = None, timeout_sec: float = 10.0) -> Dict[str, Any]:
         """
-        Kích hoạt microphone trên phần cứng robot thông qua ROS Service Trigger /airport/voice/start.
-        Có in-flight debounce, non-blocking check, timeout an toàn và liên kết phiên hành khách.
+        Kích hoạt microphone trên phần cứng robot:
+        - Chế độ Escort: phát /voice/stt_listen_request (kèm client_request_id mới) tới stt_node trên ThinkPad.
+        - Chế độ thường: gọi ROS Service Trigger /airport/voice/start.
         """
         with self._lock:
             if getattr(self, "_escort_mode", False):
-                return {
-                    "success": False,
-                    "message": "Micro robot chưa sẵn sàng."
-                }
+                return self._start_escort_stt_listen_locked(
+                    requester_id=requester_id,
+                    client_request_id=client_request_id,
+                    timeout_sec=timeout_sec,
+                )
             if getattr(self, "_voice_start_in_progress", False):
                 return {
                     "success": False,

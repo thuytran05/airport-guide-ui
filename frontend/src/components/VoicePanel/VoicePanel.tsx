@@ -3,15 +3,23 @@ import { useRobot } from '../../contexts/RobotContext';
 import styles from './VoicePanel.module.css';
 
 export const VoicePanel: React.FC = () => {
-  const { status, startVoiceSession, confirmVoiceProposal, dismissVoiceProposal } = useRobot();
+  const { status, startVoiceSession, cancelVoiceSession, confirmVoiceProposal, dismissVoiceProposal } = useRobot();
   const [triggerError, setTriggerError] = useState<string | null>(null);
   const [isCalling, setIsCalling] = useState(false);
+  const [isCanceling, setIsCanceling] = useState(false);
   const [isConfirming, setIsConfirming] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
 
-  const isAvailable = Boolean(status.voiceAvailable);
+  const escort = status.escort;
+  const isEscort = Boolean(escort?.enabled);
+  const sttListen = escort?.stt_listen;
+
+  const isAvailable = isEscort
+    ? Boolean(status.isConnected && escort?.ws_connected && (sttListen?.available ?? status.voiceAvailable))
+    : Boolean(status.voiceAvailable);
+  const isListening = status.voiceState === 'LISTENING' || Boolean(sttListen?.active);
   const isBusy =
-    status.voiceState === 'LISTENING' ||
+    isListening ||
     status.voiceState === 'PROCESSING' ||
     status.voiceState === 'SPEAKING' ||
     isCalling;
@@ -32,6 +40,21 @@ export const VoicePanel: React.FC = () => {
       setTriggerError(err?.message || 'Lỗi khi gửi yêu cầu kích hoạt microphone.');
     } finally {
       setIsCalling(false);
+    }
+  };
+
+  const handleCancelListen = async () => {
+    if (!isEscort || !sttListen?.client_request_id || isCanceling) return;
+    setIsCanceling(true);
+    try {
+      const res = await cancelVoiceSession(sttListen.client_request_id);
+      if (!res.success && res.message) {
+        setTriggerError(res.message);
+      }
+    } catch (err: any) {
+      setTriggerError(err?.message || 'Lỗi khi hủy lượt nghe.');
+    } finally {
+      setIsCanceling(false);
     }
   };
 
@@ -60,35 +83,47 @@ export const VoicePanel: React.FC = () => {
   };
 
   const getStatusText = () => {
-    if (!isAvailable) {
-      return 'Micro robot chưa sẵn sàng.';
+    if (isEscort && (!status.isConnected || !escort?.ws_connected)) {
+      return 'Mất kết nối tới hệ thống ROS / ws.';
     }
-    if (isCalling) return 'Đang gửi yêu cầu tới robot...';
+    if (!isAvailable) {
+      return isEscort
+        ? 'Micro ThinkPad chưa sẵn sàng (stt_node chưa chạy).'
+        : 'Micro robot chưa sẵn sàng.';
+    }
+    if (isCalling) return 'Đang gửi yêu cầu mở micro ThinkPad...';
+    if (isListening) {
+      return '🎤 Đang nghe — Mời bạn nói vào micro ThinkPad...';
+    }
     switch (status.voiceState) {
-      case 'LISTENING':
-        return '🎤 Đang nghe (nói vào microphone của robot)...';
       case 'PROCESSING':
         return '⚙️ Đang xử lý yêu cầu giọng nói...';
       case 'SPEAKING':
         return '🔊 Robot đang phát âm thanh phản hồi...';
       case 'ERROR':
-        return '⚠️ Trợ lý giọng nói gặp sự cố tạm thời.';
+        return sttListen?.error || '⚠️ Trợ lý giọng nói gặp sự cố tạm thời. Bấm micro để thử lại.';
       case 'IDLE':
       default:
-        return 'Nhấn nút microphone để bắt đầu trò chuyện với robot';
+        if (isEscort && sttListen?.status === 'COMPLETED') {
+          return '✓ Đã nhận dạng xong. Bấm micro nếu cần nói tiếp (VD: "Đồng ý").';
+        }
+        return isEscort
+          ? 'Bấm nút micro một lần rồi nói vào micro ThinkPad'
+          : 'Nhấn nút microphone để bắt đầu trò chuyện với robot';
     }
   };
 
   const getButtonTitle = () => {
     if (!isAvailable) {
-      return 'Trợ lý giọng nói hiện chưa sẵn sàng';
+      return isEscort ? 'Micro ThinkPad hiện chưa sẵn sàng' : 'Trợ lý giọng nói hiện chưa sẵn sàng';
     }
     if (isBusy) {
-      return 'Đang trong phiên tương tác giọng nói';
+      return 'Đang trong lượt nghe trên micro ThinkPad';
     }
-    return 'Bấm để nói (microphone trên robot)';
+    return isEscort ? 'Bấm để nói (micro ThinkPad trên ROS)' : 'Bấm để nói (microphone trên robot)';
   };
 
+  const activeError = triggerError || (isEscort && status.voiceState === 'ERROR' ? sttListen?.error || null : null);
   const proposal = status.voiceProposal;
 
   return (
@@ -106,7 +141,7 @@ export const VoicePanel: React.FC = () => {
 
       {!isAvailable && (
         <div className={styles.offlineBanner}>
-          <span>⚠️ Micro robot chưa sẵn sàng</span>
+          <span>{isEscort ? '⚠️ Micro ThinkPad chưa sẵn sàng' : '⚠️ Micro robot chưa sẵn sàng'}</span>
         </div>
       )}
 
@@ -124,11 +159,21 @@ export const VoicePanel: React.FC = () => {
           </svg>
         </button>
         <p className={styles.statusDescription}>{getStatusText()}</p>
+        {isEscort && isListening && sttListen?.client_request_id && (
+          <button
+            type="button"
+            className={styles.dismissSmallBtn}
+            onClick={handleCancelListen}
+            disabled={isCanceling}
+          >
+            {isCanceling ? 'Đang hủy...' : 'Hủy nghe'}
+          </button>
+        )}
       </div>
 
-      {triggerError && (
+      {activeError && (
         <div className={styles.errorMessage}>
-          <span>{triggerError}</span>
+          <span>{activeError}</span>
         </div>
       )}
 
@@ -211,7 +256,11 @@ export const VoicePanel: React.FC = () => {
       )}
 
       <div className={styles.footerNote}>
-        <small>💡 Giọng nói được xử lý trực tiếp qua microphone trên thân robot. Trình duyệt không thu âm microphone máy tính.</small>
+        <small>
+          {isEscort
+            ? '💡 Giọng nói được thu trực tiếp qua micro ThinkPad trên ROS. Trình duyệt không thu âm và không xin quyền micro.'
+            : '💡 Giọng nói được xử lý trực tiếp qua microphone trên thân robot. Trình duyệt không thu âm microphone máy tính.'}
+        </small>
       </div>
     </div>
   );

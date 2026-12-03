@@ -118,6 +118,26 @@ export interface EscortStatus {
   recent_requests: Record<string, any>[];
   last_feedback: EscortFeedback | null;
   tracking: EscortTrackingState;
+  stt_listen?: EscortSttListenState | null;
+}
+
+export interface EscortSttListenState {
+  available: boolean;
+  active: boolean;
+  status: string;
+  client_request_id?: string | null;
+  error?: string | null;
+  last_result?: {
+    client_request_id?: string;
+    ok: boolean;
+    status: string;
+    transcript: string;
+    published_to_voice_text: boolean;
+    message?: string;
+    backend?: string;
+    device?: number | string;
+    timestamp?: number;
+  } | null;
 }
 
 // 3. Trạng thái Robot (Khớp với ROS RobotState.msg & Telemetry)
