@@ -488,6 +488,7 @@ class RosRobotAdapter(BaseRobotAdapter):
         self._escort_stt_timeout_sec: float = 10.0
         self._escort_stt_seq: int = 0
         self._escort_stt_last_result: Optional[Dict[str, Any]] = None
+        self._escort_stt_canceled_ids: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._escort_owners_file: Optional[pathlib.Path] = (
             self._destinations_file.parent / "escort_owners.json"
             if hasattr(self, "_destinations_file") and self._destinations_file
@@ -1046,7 +1047,17 @@ class RosRobotAdapter(BaseRobotAdapter):
                 }
 
     def _on_escort_voice_say(self, msg: String):
-        text = str(getattr(msg, "data", "") or "").strip()
+        raw = str(getattr(msg, "data", "") or "").strip()
+        if not raw:
+            return
+        text = raw
+        if raw.startswith("{"):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and parsed.get("text"):
+                    text = str(parsed["text"]).strip()
+            except Exception:
+                pass
         if not text:
             return
         with self._lock:
@@ -1070,8 +1081,11 @@ class RosRobotAdapter(BaseRobotAdapter):
 
         with self._lock:
             active_id = str(self._escort_stt_req_id or "")
-            if active_id and req_id and req_id != active_id:
-                logger.info(f"Bỏ qua kết quả STT cũ/khác phiên ({req_id} != {active_id}, status={status}).")
+            if req_id and req_id in self._escort_stt_canceled_ids:
+                logger.info(f"Bỏ qua sự kiện STT cũ của lượt đã hủy ({req_id}, status={status}).")
+                return
+            if not self._escort_stt_active or not active_id or (req_id and req_id != active_id):
+                logger.info(f"Bỏ qua kết quả STT không thuộc lượt hiện hành (req={req_id}, active={active_id}, status={status}).")
                 return
 
             self._escort_stt_last_result = {
@@ -1086,6 +1100,14 @@ class RosRobotAdapter(BaseRobotAdapter):
                 "timestamp": data.get("timestamp") or time.time(),
             }
 
+            if status == "OPENING":
+                self._escort_stt_active = True
+                self._escort_stt_status = "OPENING"
+                if self._voice_state != "LISTENING":
+                    self._voice_state = "OPENING"
+                self._escort_stt_error = None
+                return
+
             if status == "LISTENING":
                 self._escort_stt_active = True
                 self._escort_stt_status = "LISTENING"
@@ -1094,11 +1116,12 @@ class RosRobotAdapter(BaseRobotAdapter):
                 return
 
             if status == "DUPLICATE_REQUEST":
-                # Nếu yêu cầu gốc cùng ID vẫn đang LISTENING, tiếp tục chờ kết quả lượt gốc
+                # Nếu yêu cầu gốc cùng ID vẫn đang mở/nghe, tiếp tục chờ kết quả lượt gốc
                 if self._escort_stt_active and req_id == active_id:
-                    logger.info(f"Nhận DUPLICATE_REQUEST cho lượt đang LISTENING ({req_id}), tiếp tục chờ.")
+                    logger.info(f"Nhận DUPLICATE_REQUEST cho lượt đang hoạt động ({req_id}), tiếp tục chờ.")
                     return
                 self._escort_stt_active = False
+                self._escort_stt_req_id = None
                 self._escort_stt_status = status
                 self._voice_state = "ERROR"
                 self._escort_stt_error = message or "Yêu cầu trùng lặp."
@@ -1106,6 +1129,7 @@ class RosRobotAdapter(BaseRobotAdapter):
 
             if status == "COMPLETED":
                 self._escort_stt_active = False
+                self._escort_stt_req_id = None
                 self._escort_stt_status = "COMPLETED"
                 self._voice_state = "IDLE"
                 if transcript:
@@ -1120,6 +1144,7 @@ class RosRobotAdapter(BaseRobotAdapter):
 
             # Các trạng thái kết thúc lỗi hoặc hủy
             self._escort_stt_active = False
+            self._escort_stt_req_id = None
             self._escort_stt_status = status or "ERROR"
             if status in ("CANCELED", "CANCELED_NOOP"):
                 self._voice_state = "IDLE"
@@ -1708,6 +1733,7 @@ class RosRobotAdapter(BaseRobotAdapter):
                     result["message"] = "Mất kết nối tới hệ thống điều phối ws."
                 if self._escort_stt_active and (time.monotonic() - self._escort_stt_started_mono) > (self._escort_stt_timeout_sec + 6.0):
                     self._escort_stt_active = False
+                    self._escort_stt_req_id = None
                     self._escort_stt_status = "TIMEOUT"
                     self._voice_state = "ERROR"
                     self._escort_stt_error = "Quá thời gian chờ phản hồi từ micro ThinkPad."
@@ -3072,10 +3098,10 @@ class RosRobotAdapter(BaseRobotAdapter):
         self._escort_stt_active = True
         self._escort_stt_started_mono = time.monotonic()
         self._escort_stt_timeout_sec = clamped_timeout
-        self._escort_stt_status = "LISTENING"
+        self._escort_stt_status = "OPENING"
         self._escort_stt_error = None
         self._escort_stt_last_result = None
-        self._voice_state = "LISTENING"
+        self._voice_state = "OPENING"
         self._voice_requester_id = str(requester_id or "")
         self._voice_transcript = None
         self._voice_response = None
@@ -3089,6 +3115,7 @@ class RosRobotAdapter(BaseRobotAdapter):
             pub.publish(String(data=json.dumps(payload, ensure_ascii=False)))
         except Exception as e:
             self._escort_stt_active = False
+            self._escort_stt_req_id = None
             self._escort_stt_status = "ERROR"
             self._voice_state = "ERROR"
             self._escort_stt_error = f"Lỗi gửi yêu cầu nghe tới ROS: {e}"
@@ -3097,8 +3124,8 @@ class RosRobotAdapter(BaseRobotAdapter):
         return {
             "success": True,
             "client_request_id": req_id,
-            "status": "LISTENING",
-            "message": "Đang mở micro ThinkPad. Mời bạn nói...",
+            "status": "OPENING",
+            "message": "Đã gửi yêu cầu mở micro ThinkPad...",
         }
 
     def cancel_voice_session(self, requester_id: str = "", client_request_id: Optional[str] = None) -> Dict[str, Any]:
@@ -3116,12 +3143,22 @@ class RosRobotAdapter(BaseRobotAdapter):
             pub = getattr(self, "_pub_escort_stt_listen_request", None)
             if pub is None:
                 return {"success": False, "message": "Kênh /voice/stt_listen_request chưa sẵn sàng."}
+            canceled_id = str(self._escort_stt_req_id)
+            self._escort_stt_canceled_ids[canceled_id] = time.time()
+            self._escort_stt_canceled_ids.move_to_end(canceled_id)
+            while len(self._escort_stt_canceled_ids) > 100:
+                self._escort_stt_canceled_ids.popitem(last=False)
+            self._escort_stt_active = False
+            self._escort_stt_req_id = None
+            self._escort_stt_status = "CANCELED"
+            self._voice_state = "IDLE"
+            self._escort_stt_error = "Đã hủy lượt nghe hiện tại."
             payload = {
-                "client_request_id": self._escort_stt_req_id,
+                "client_request_id": canceled_id,
                 "action": "cancel",
             }
             pub.publish(String(data=json.dumps(payload, ensure_ascii=False)))
-            return {"success": True, "client_request_id": self._escort_stt_req_id, "message": "Đã gửi yêu cầu hủy lượt nghe."}
+            return {"success": True, "client_request_id": canceled_id, "status": "CANCELED", "message": "Đã gửi yêu cầu hủy lượt nghe."}
 
     def start_voice_session(self, requester_id: str = "", client_request_id: Optional[str] = None, timeout_sec: float = 10.0) -> Dict[str, Any]:
         """

@@ -162,7 +162,7 @@ export type NavigationState =
   | 'FAILED'
   | 'UNKNOWN';
 
-export type VoiceState = 'IDLE' | 'LISTENING' | 'PROCESSING' | 'SPEAKING' | 'ERROR';
+export type VoiceState = 'IDLE' | 'OPENING' | 'LISTENING' | 'PROCESSING' | 'SPEAKING' | 'ERROR';
 
 export interface VoiceProposal {
   proposal_id: string;

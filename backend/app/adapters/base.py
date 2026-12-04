@@ -224,3 +224,65 @@ class BaseRobotAdapter(ABC):
     def dispose(self) -> None:
         """Dọn dẹp tiến trình / kết nối khi dừng ứng dụng"""
         pass
+
+
+def compute_voice_visibility(
+    status: Dict[str, Any],
+    user_id: Optional[str],
+    session_id: Optional[str],
+    is_admin: bool,
+    active_proposal: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    Quy tắc hiển thị dữ liệu giọng nói dùng chung cho REST và WebSocket:
+    - Admin thấy toàn bộ.
+    - Passenger chỉ thấy transcript/phản hồi của đúng phiên đã kích hoạt micro.
+    """
+    voice_req_id = status.get("voice_requester_id") or (
+        active_proposal.get("requester_id") if active_proposal else ""
+    )
+    if voice_req_id:
+        return bool(
+            is_admin
+            or (user_id and user_id == voice_req_id)
+            or (session_id and session_id == voice_req_id)
+        )
+    stt_listen = ((status.get("escort") or {}).get("stt_listen") or {})
+    last_res = stt_listen.get("last_result") or {}
+    has_private_voice = bool(
+        status.get("voice_transcript")
+        or status.get("voice_response")
+        or last_res.get("transcript")
+    )
+    return is_admin or (not has_private_voice)
+
+
+def sanitize_escort_for_user(
+    escort_info: Optional[Dict[str, Any]],
+    can_see_voice: bool,
+) -> Optional[Dict[str, Any]]:
+    """
+    Trả về bản sao escort đã lọc nội dung riêng tư của lượt nghe STT cho người nhận không phải chủ lượt.
+    Không sửa trực tiếp dict dùng chung để tránh làm mất dữ liệu của người gửi yêu cầu.
+    """
+    if not isinstance(escort_info, dict):
+        return escort_info
+    if can_see_voice:
+        return escort_info
+    stt_listen = escort_info.get("stt_listen")
+    if not isinstance(stt_listen, dict):
+        return escort_info
+
+    escort_copy = dict(escort_info)
+    stt_copy = dict(stt_listen)
+    stt_copy["client_request_id"] = None
+    stt_copy["error"] = None
+    last_result = stt_copy.get("last_result")
+    if isinstance(last_result, dict):
+        lr_copy = dict(last_result)
+        lr_copy["client_request_id"] = ""
+        lr_copy["transcript"] = ""
+        lr_copy["message"] = ""
+        stt_copy["last_result"] = lr_copy
+    escort_copy["stt_listen"] = stt_copy
+    return escort_copy

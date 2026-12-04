@@ -6,6 +6,7 @@ export const VoicePanel: React.FC = () => {
   const { status, startVoiceSession, cancelVoiceSession, confirmVoiceProposal, dismissVoiceProposal } = useRobot();
   const [triggerError, setTriggerError] = useState<string | null>(null);
   const [isCalling, setIsCalling] = useState(false);
+  const [pendingReqId, setPendingReqId] = useState<string | null>(null);
   const [isCanceling, setIsCanceling] = useState(false);
   const [isConfirming, setIsConfirming] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
@@ -17,22 +18,28 @@ export const VoicePanel: React.FC = () => {
   const isAvailable = isEscort
     ? Boolean(status.isConnected && escort?.ws_connected && (sttListen?.available ?? status.voiceAvailable))
     : Boolean(status.voiceAvailable);
-  const isListening = status.voiceState === 'LISTENING' || Boolean(sttListen?.active);
+  const isListening = status.voiceState === 'LISTENING' || (Boolean(sttListen?.active) && sttListen?.status === 'LISTENING');
+  const isOpening = !isListening && (status.voiceState === 'OPENING' || (Boolean(sttListen?.active) && sttListen?.status === 'OPENING') || isCalling);
   const isBusy =
+    isOpening ||
     isListening ||
     status.voiceState === 'PROCESSING' ||
-    status.voiceState === 'SPEAKING' ||
-    isCalling;
+    status.voiceState === 'SPEAKING';
 
   const isDisabled = !isAvailable || isBusy;
+  const activeListenReqId = sttListen?.client_request_id || pendingReqId;
 
   const handleMicClick = async () => {
     if (isDisabled) return;
     setTriggerError(null);
     setConfirmError(null);
+    setPendingReqId(null);
     setIsCalling(true);
     try {
       const res = await startVoiceSession();
+      if (res.client_request_id) {
+        setPendingReqId(res.client_request_id);
+      }
       if (!res.success) {
         setTriggerError(res.message || 'Không thể kích hoạt lượt nghe.');
       }
@@ -44,11 +51,13 @@ export const VoicePanel: React.FC = () => {
   };
 
   const handleCancelListen = async () => {
-    if (!isEscort || !sttListen?.client_request_id || isCanceling) return;
+    if (!isEscort || !activeListenReqId || isCanceling) return;
     setIsCanceling(true);
     try {
-      const res = await cancelVoiceSession(sttListen.client_request_id);
-      if (!res.success && res.message) {
+      const res = await cancelVoiceSession(activeListenReqId);
+      if (res.success) {
+        setPendingReqId(null);
+      } else if (res.message) {
         setTriggerError(res.message);
       }
     } catch (err: any) {
@@ -91,9 +100,11 @@ export const VoicePanel: React.FC = () => {
         ? 'Micro ThinkPad chưa sẵn sàng (stt_node chưa chạy).'
         : 'Micro robot chưa sẵn sàng.';
     }
-    if (isCalling) return 'Đang gửi yêu cầu mở micro ThinkPad...';
     if (isListening) {
-      return '🎤 Đang nghe — Mời bạn nói vào micro ThinkPad...';
+      return '🎤 Đang nghe — mời bạn nói';
+    }
+    if (isOpening) {
+      return '⏳ Đang mở micro…';
     }
     switch (status.voiceState) {
       case 'PROCESSING':
@@ -125,6 +136,7 @@ export const VoicePanel: React.FC = () => {
 
   const activeError = triggerError || (isEscort && status.voiceState === 'ERROR' ? sttListen?.error || null : null);
   const proposal = status.voiceProposal;
+  const displayState = !isAvailable ? 'OFFLINE' : isListening ? 'LISTENING' : isOpening ? 'OPENING' : status.voiceState;
 
   return (
     <div className={styles.voiceCard}>
@@ -132,10 +144,10 @@ export const VoicePanel: React.FC = () => {
         <span className={styles.title}>Trợ lý Giọng nói Robot</span>
         <span
           className={`${styles.stateBadge} ${
-            !isAvailable ? styles.offline : styles[status.voiceState.toLowerCase()] || styles.idle
+            !isAvailable ? styles.offline : styles[displayState.toLowerCase()] || styles.idle
           }`}
         >
-          {!isAvailable ? 'OFFLINE' : status.voiceState}
+          {displayState}
         </span>
       </div>
 
@@ -159,7 +171,7 @@ export const VoicePanel: React.FC = () => {
           </svg>
         </button>
         <p className={styles.statusDescription}>{getStatusText()}</p>
-        {isEscort && isListening && sttListen?.client_request_id && (
+        {isEscort && (isOpening || isListening) && activeListenReqId && (
           <button
             type="button"
             className={styles.dismissSmallBtn}

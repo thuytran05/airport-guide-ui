@@ -969,20 +969,33 @@ def test_escort_stt_listen_contract_and_guards(monkeypatch):
         pax1_hdr = {"Authorization": f"Bearer {pax1['session_token']}"}
         pax2_hdr = {"Authorization": f"Bearer {pax2['session_token']}"}
 
-        # 1. Passenger 1 bấm mic -> phát /voice/stt_listen_request với client_request_id mới
+        # 1. Passenger 1 bấm mic -> HTTP chỉ xác nhận OPENING, chưa LISTENING cho tới khi ws phát LISTENING
         r1 = client.post("/api/robot/voice/start", json={"client_request_id": "stt-req-1"}, headers=pax1_hdr)
         assert r1.status_code == 200
         assert r1.json()["client_request_id"] == "stt-req-1"
+        assert r1.json()["status"] == "OPENING"
         assert len(pub_stt.published) == 1
         assert pub_stt.published[0]["action"] == "start"
         assert pub_stt.published[0]["client_request_id"] == "stt-req-1"
 
-        # 2. Tab khác / Passenger 2 bấm khi đang LISTENING -> 409 MIC_BUSY, không phát thêm request
+        st_open = client.get("/api/robot/status", headers=pax1_hdr).json()
+        assert st_open["voice_state"] == "OPENING"
+        assert st_open["escort"]["stt_listen"]["status"] == "OPENING"
+        assert st_open["escort"]["stt_listen"]["active"] is True
+
+        # 2. Tab khác / Passenger 2 bấm khi đang OPENING -> 409 MIC_BUSY, không phát thêm request
         r2 = client.post("/api/robot/voice/start", json={"client_request_id": "stt-req-2"}, headers=pax2_hdr)
         assert r2.status_code == 409
         assert len(pub_stt.published) == 1
 
-        # 3. Nhận LISTENING rồi nhận DUPLICATE_REQUEST cùng ID -> vẫn tiếp tục chờ lượt gốc
+        # 3. Nhận OPENING rồi LISTENING từ ws rồi nhận DUPLICATE_REQUEST cùng ID -> chuyển LISTENING và tiếp tục chờ lượt gốc
+        ad._on_escort_stt_listen_result(DummyStringMsg(json.dumps({
+            "client_request_id": "stt-req-1", "ok": True, "status": "OPENING", "transcript": "", "published_to_voice_text": False,
+        })))
+        st_ws_open = client.get("/api/robot/status", headers=pax1_hdr).json()
+        assert st_ws_open["voice_state"] == "OPENING"
+        assert st_ws_open["escort"]["stt_listen"]["active"] is True
+
         ad._on_escort_stt_listen_result(DummyStringMsg(json.dumps({
             "client_request_id": "stt-req-1", "ok": True, "status": "LISTENING", "transcript": "", "published_to_voice_text": False,
         })))
@@ -1013,12 +1026,16 @@ def test_escort_stt_listen_contract_and_guards(monkeypatch):
         assert st_p1["voice_state"] == "IDLE"
         assert st_p1["voice_transcript"] == "cổng trái"
         assert st_p1["voice_response"] == "Đang dẫn đường tới cổng trái."
+        assert st_p1["escort"]["stt_listen"]["last_result"]["transcript"] == "cổng trái"
 
-        # Passenger 2 không thấy transcript riêng tư của Passenger 1
+        # Passenger 2 không thấy transcript riêng tư của Passenger 1 trên REST
         st_p2 = client.get("/api/robot/status", headers=pax2_hdr).json()
         assert st_p2["voice_transcript"] is None
+        assert st_p2["voice_response"] is None
+        assert st_p2["escort"]["stt_listen"]["last_result"]["transcript"] == ""
+        assert st_p2["escort"]["stt_listen"]["client_request_id"] is None
 
-        # 6. Lượt mới gặp SILENCE_TIMEOUT -> báo lỗi rõ ràng và cho phép thử lại + hủy đúng ID
+        # 6. Lượt mới gặp SILENCE_TIMEOUT -> báo lỗi rõ ràng và cho phép thử lại + hủy lúc đang OPENING
         r3 = client.post("/api/robot/voice/start", json={"client_request_id": "stt-req-3"}, headers=pax1_hdr)
         assert r3.status_code == 200
         ad._on_escort_stt_listen_result(DummyStringMsg(json.dumps({
@@ -1028,14 +1045,113 @@ def test_escort_stt_listen_contract_and_guards(monkeypatch):
         assert st_err["voice_state"] == "ERROR"
         assert "Im lặng" in st_err["escort"]["stt_listen"]["error"]
 
-        # Thử lại sau lỗi & hủy bằng đúng client_request_id của phiên
+        # Thử lại sau lỗi, hủy ngay lúc OPENING bằng đúng client_request_id, và sự kiện LISTENING cũ không bật lại mic
         r4 = client.post("/api/robot/voice/start", json={"client_request_id": "stt-req-4"}, headers=pax1_hdr)
         assert r4.status_code == 200
         r_cancel_p1 = client.post("/api/robot/voice/cancel", json={}, headers=pax1_hdr)
         assert r_cancel_p1.status_code == 200
         assert pub_stt.published[-1] == {"client_request_id": "stt-req-4", "action": "cancel"}
+
+        ad._on_escort_stt_listen_result(DummyStringMsg(json.dumps({
+            "client_request_id": "stt-req-4", "ok": True, "status": "LISTENING", "transcript": "", "published_to_voice_text": False,
+        })))
+        st_after_cancel = client.get("/api/robot/status", headers=pax1_hdr).json()
+        assert st_after_cancel["voice_state"] == "IDLE"
+        assert st_after_cancel["escort"]["stt_listen"]["active"] is False
     finally:
         app.dependency_overrides.pop(get_robot_adapter, None)
+
+
+def test_escort_ws_broadcaster_privacy_and_no_shared_mutation(monkeypatch):
+    import asyncio
+    from app.auth.models import User, UserRole
+    import app.ws.broadcaster as broadcaster_mod
+    from app.ws.manager import ws_manager
+
+    monkeypatch.setenv("ROBOT_PROFILE", "escort")
+    ad = _create_isolated_escort_adapter()
+    ad._on_escort_ui_status(DummyStringMsg(json.dumps({"mission_state": "IDLE"})))
+
+    class DummySttPub:
+        def get_subscription_count(self):
+            return 1
+
+        def publish(self, msg):
+            pass
+
+    ad._pub_escort_stt_listen_request = DummySttPub()
+    ad.start_voice_session(requester_id="pax-A", client_request_id="stt-ws-1")
+    ad._on_escort_stt_listen_result(DummyStringMsg(json.dumps({
+        "client_request_id": "stt-ws-1",
+        "ok": True,
+        "status": "COMPLETED",
+        "transcript": "cổng trái",
+        "published_to_voice_text": True,
+        "message": "Đã nhận dạng: cổng trái",
+    })))
+    ad._on_escort_voice_say(DummyStringMsg("Đang dẫn đường tới cổng trái."))
+
+    class DummyWS:
+        def __init__(self):
+            self.sent = []
+
+        async def send_json(self, data):
+            self.sent.append(data)
+
+    ws_b = DummyWS()
+    ws_a = DummyWS()
+    ws_adm = DummyWS()
+    user_b = User(id="pax-B", username="pax_b", full_name="Pax B", hashed_password="x", role=UserRole.PASSENGER, session_id="pax-B")
+    user_a = User(id="pax-A", username="pax_a", full_name="Pax A", hashed_password="x", role=UserRole.PASSENGER, session_id="pax-A")
+    user_adm = User(id="admin", username="admin", full_name="Admin", hashed_password="x", role=UserRole.ADMIN, session_id="admin-1")
+
+    # Đặt B trước A để chứng minh lọc của B không làm mất dữ liệu trên snapshot của A
+    ws_manager.active_connections[ws_b] = user_b
+    ws_manager.active_connections[ws_a] = user_a
+    ws_manager.active_connections[ws_adm] = user_adm
+
+    async def _run_once():
+        task = asyncio.create_task(broadcaster_mod.telemetry_broadcaster_loop())
+        try:
+            for _ in range(20):
+                await asyncio.sleep(0.05)
+                if ws_b.sent and ws_a.sent and ws_adm.sent:
+                    break
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    monkeypatch.setattr(broadcaster_mod, "get_robot_adapter", lambda: ad)
+    app.dependency_overrides[get_robot_adapter] = lambda: ad
+    try:
+        asyncio.run(_run_once())
+    finally:
+        ws_manager.active_connections.pop(ws_b, None)
+        ws_manager.active_connections.pop(ws_a, None)
+        ws_manager.active_connections.pop(ws_adm, None)
+        app.dependency_overrides.pop(get_robot_adapter, None)
+
+    assert ws_b.sent and ws_a.sent and ws_adm.sent
+    rs_b = ws_b.sent[-1]["robot_status"]
+    rs_a = ws_a.sent[-1]["robot_status"]
+    rs_adm = ws_adm.sent[-1]["robot_status"]
+
+    # B không thấy transcript/phản hồi của A
+    assert rs_b["voice_transcript"] is None
+    assert rs_b["voice_response"] is None
+    assert rs_b["escort"]["stt_listen"]["last_result"]["transcript"] == ""
+    assert rs_b["escort"]["stt_listen"]["last_result"]["message"] == ""
+    assert rs_b["escort"]["stt_listen"]["client_request_id"] is None
+
+    # A và Admin vẫn thấy nguyên vẹn (không bị đột biến bởi B)
+    assert rs_a["voice_transcript"] == "cổng trái"
+    assert rs_a["voice_response"] == "Đang dẫn đường tới cổng trái."
+    assert rs_a["escort"]["stt_listen"]["last_result"]["transcript"] == "cổng trái"
+    assert rs_adm["voice_transcript"] == "cổng trái"
+    assert rs_adm["escort"]["stt_listen"]["last_result"]["transcript"] == "cổng trái"
 
 
 

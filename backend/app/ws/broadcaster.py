@@ -4,7 +4,11 @@ import logging
 from typing import Dict, Any
 from ..auth.models import UserRole
 from ..adapters.factory import get_robot_adapter
-from ..adapters.base import compute_manual_control_access
+from ..adapters.base import (
+    compute_manual_control_access,
+    compute_voice_visibility,
+    sanitize_escort_for_user,
+)
 from ..services.event_logger import event_logger
 from .manager import ws_manager
 
@@ -103,17 +107,14 @@ async def telemetry_broadcaster_loop():
                             "created_at": active_proposal["created_at"],
                         }
 
-                # Lọc riêng tư giọng nói: chỉ requester hoặc Admin mới thấy transcript/response
-                voice_req_id = status.get("voice_requester_id") or (active_proposal.get("requester_id") if active_proposal else "")
-                can_see_voice = False
-                if voice_req_id:
-                    can_see_voice = bool(
-                        user and (
-                            user.id == voice_req_id or
-                            getattr(user, "session_id", None) == voice_req_id or
-                            user.role == UserRole.ADMIN
-                        )
-                    )
+                # Lọc riêng tư giọng nói: chỉ requester hoặc Admin mới thấy transcript/response và chi tiết STT
+                can_see_voice = compute_voice_visibility(
+                    status,
+                    user_id=user.id if user else None,
+                    session_id=getattr(user, "session_id", None) if user else None,
+                    is_admin=bool(user and user.role == UserRole.ADMIN),
+                    active_proposal=active_proposal,
+                )
                 user_transcript = status["voice_transcript"] if can_see_voice else None
                 user_response = status["voice_response"] if can_see_voice else None
 
@@ -126,7 +127,7 @@ async def telemetry_broadcaster_loop():
                     )
                 )
 
-                escort_info = status.get("escort")
+                escort_info = sanitize_escort_for_user(status.get("escort"), can_see_voice)
                 is_escort = bool(isinstance(escort_info, dict) and escort_info.get("enabled"))
                 can_manual_control, manual_lock_reason = compute_manual_control_access(
                     status,

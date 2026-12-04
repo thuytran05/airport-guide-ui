@@ -6,7 +6,12 @@ from pydantic import BaseModel, Field
 from ..auth.models import User, UserRole
 from ..auth.dependencies import get_current_user, require_role
 from ..adapters.factory import get_robot_adapter
-from ..adapters.base import BaseRobotAdapter, compute_manual_control_access
+from ..adapters.base import (
+    BaseRobotAdapter,
+    compute_manual_control_access,
+    compute_voice_visibility,
+    sanitize_escort_for_user,
+)
 
 router = APIRouter(prefix="/api/robot", tags=["Robot Operations"])
 
@@ -72,31 +77,19 @@ async def get_robot_status(
     st["has_active_trip"] = bool(owner_id or (is_escort and escort_info.get("active_mission") is not None))
     st["is_owner"] = bool((owner_id and current_user and current_user.id == owner_id) or is_admin)
 
-    # Lọc riêng tư giọng nói
+    # Lọc riêng tư giọng nói (dùng chung quy tắc với WebSocket broadcaster)
     active_proposal = adapter.get_voice_proposal() if hasattr(adapter, "get_voice_proposal") else None
-    voice_req_id = st.get("voice_requester_id") or (active_proposal.get("requester_id") if active_proposal else "")
-    can_see_voice = False
-    if voice_req_id:
-        can_see_voice = bool(
-            current_user and (
-                current_user.role == UserRole.ADMIN or
-                current_user.id == voice_req_id or
-                getattr(current_user, "session_id", None) == voice_req_id
-            )
-        )
-    elif not st.get("voice_transcript"):
-        can_see_voice = True
-
+    can_see_voice = compute_voice_visibility(
+        st,
+        user_id=current_user.id if current_user else None,
+        session_id=getattr(current_user, "session_id", None) if current_user else None,
+        is_admin=is_admin,
+        active_proposal=active_proposal,
+    )
     if not can_see_voice:
         st["voice_transcript"] = None
         st["voice_response"] = None
-        if isinstance(st.get("escort"), dict) and isinstance(st["escort"].get("stt_listen"), dict):
-            stt = dict(st["escort"]["stt_listen"])
-            if isinstance(stt.get("last_result"), dict):
-                lr = dict(stt["last_result"])
-                lr["transcript"] = ""
-                stt["last_result"] = lr
-            st["escort"] = {**st["escort"], "stt_listen": stt}
+        st["escort"] = sanitize_escort_for_user(st.get("escort"), False)
 
     # Phân quyền điều khiển tay theo client
     current_manual_op = st.get("manual_operator_id")
